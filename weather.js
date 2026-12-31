@@ -1,5 +1,5 @@
 const AHEAD = 10, HOUR = 3600e3;
-// Four independent national models. Their average is the forecast; their spread is the range.
+// Four independent national models. See lean() and addNws() for how they become one cautious number.
 const MODELS = [["gfs_seamless","GFS, United States"],["ecmwf_ifs025","ECMWF, Europe"],["icon_seamless","ICON, Germany"],["gem_seamless","GEM, Canada"]];
 const SKY = ["cloud_cover","wind_speed_10m","wind_gusts_10m","wind_direction_10m","freezing_level_height"];
 
@@ -60,7 +60,25 @@ function readHours(raw, sky, climate) {
       t:mean(have.map(r => r.t)), mm:mean(have.map(r => r.mm)), snow:mean(have.map(r => r.snow)), by:runs.map(r => r && r.snow),
       cloud:extra("cloud_cover"), wind:extra("wind_speed_10m"), gust:extra("wind_gusts_10m"), dir:extra("wind_direction_10m"), frz:extra("freezing_level_height")});
   }
-  return out;
+  return lean(out);
+}
+
+// Lean low: each ski day counts halfway between the average model and the lowest one
+function lean(hours) {
+  const days = new Map();
+  for (const x of hours) (days.get(x.date) || days.set(x.date, []).get(x.date)).push(x);
+  for (const a of days.values()) { const {snow, lo} = tally(a); if (snow > 0) for (const x of a) x.snow *= (snow+lo)/2/snow; }
+  return hours;
+}
+// Where the National Weather Service has a forecast it counts for two thirds. It covers one elevation, so for
+// another one (hours) it is scaled by how the models differ from the matching elevation (mid), day by day.
+function addNws(hours, nws, mid = hours) {
+  if (!nws) return hours;
+  const at = new Map(nws.hours.map(x => [x.start, x.snow])), total = a => a.reduce((m,x) => m.set(x.date, (m.get(x.date) || 0)+x.snow), new Map());
+  const here = total(hours), there = total(mid);
+  return hours.map(x => { if (!at.has(x.start)) return x;
+    const scale = mid === hours || !(there.get(x.date) > 0.5) ? 1 : Math.min(2, here.get(x.date)/there.get(x.date)), n = at.get(x.start)*scale;
+    return {...x, nws:n, snow:(2*n+x.snow)/3}; });
 }
 
 // National Weather Service forecast, adjusted by local forecasters. US only, one elevation per resort, three to seven days.
@@ -98,12 +116,13 @@ function morningTotals(hours) {
   return Object.fromEntries(Object.entries(out).filter(([,v]) => v[1] === 24).map(([d,v]) => [d,v[0]]));
 }
 
-// Total snow over some hours: the average, each model's own total, and the lowest and highest.
+// Total snow over some hours: the estimate, each model's own total, and the lowest and highest.
 // A model that stops partway through the period (they run for different lengths) gets no total.
 function tally(hours) {
   const snow = hours.reduce((s,x) => s+x.snow, 0);
   const by = MODELS.map((_,m) => { const a = hours.filter(x => x.by[m] != null); return a.length && a.length >= hours.length*.9 ? a.reduce((s,x) => s+x.by[m], 0) : null; });
-  const have = by.filter(v => v != null);
+  const covered = hours.filter(x => x.nws != null), have = by.filter(v => v != null);
+  if (covered.length && covered.length >= hours.length*.9) have.push(covered.reduce((s,x) => s+x.nws, 0));
   return {n:hours.length, snow, by, lo:Math.min(snow, ...have), hi:Math.max(snow, ...have)};
 }
 
@@ -152,4 +171,4 @@ function sampleResponse({lat, lon, ft}, past, ahead) {
   }
   return {utc_offset_seconds: off, hourly};
 }
-if (typeof module !== "undefined") module.exports = {MODELS, snowCm, summarize, summarizeHours, readHours, readNws, morningTotals, tally};
+if (typeof module !== "undefined") module.exports = {MODELS, snowCm, summarize, summarizeHours, readHours, addNws, readNws, morningTotals, tally};

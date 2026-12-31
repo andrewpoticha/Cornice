@@ -12,9 +12,9 @@ MODELS.forEach(([m],i) => {
 });
 const w = summarize({utc_offset_seconds:-7*3600, hourly}, null, "inland", now), r = Math.round;
 assert.equal(w.today, "2027-01-05"); assert.equal(w.days.length, 10);
-const d = w.days[1]; assert.equal(d.date, "2027-01-06"); assert.equal(r(d.night), 15); assert.equal(d.day, 0);
-assert.deepEqual([r(d.lo), r(d.snow), r(d.hi)], [8,15,23]); assert.deepEqual(w.next24.by.map(r), [8,15,23,15]);
-assert.equal(r(w.first5.snow), 15); assert.equal(w.next5.by[2], null); assert.equal(w.next5.snow, 0);
+const d = w.days[1]; assert.equal(d.date, "2027-01-06"); assert(Math.abs(d.night-11.25) < 0.01); assert.equal(d.day, 0);
+assert.deepEqual([r(d.lo), r(d.hi)], [8,23]); assert.deepEqual(w.next24.by.map(r), [8,15,23,15]);
+assert(Math.abs(w.first5.snow-11.25) < 0.01); assert.equal(w.next5.by[2], null); assert.equal(w.next5.snow, 0);
 assert.equal(r(w.days[0].snow), 15); assert.equal(w.ahead[0].snow, 0);
 // National Weather Service: 60 mm of snow over 6 hours, half of it before 6 pm Pacific on Jan 5
 const span = v => ({values:[{validTime:"2027-01-05T23:00:00+00:00/PT6H", value:v}, {validTime:"2027-01-06T05:00:00+00:00/P1DT12H", value:0}]});
@@ -24,4 +24,8 @@ const {scoreNws} = require("./check.js"), sc = scoreNws({a:{"2027-01-01":{"2027-
 assert.deepEqual(sc, [{id:"a", date:"2027-01-04", est:9, lead:3, reported:6}]);
 assert.equal(g.offset, -8*3600); assert.equal(g.hours.length, 42);
 assert(Math.abs(o.days[0].snow-3) < 1e-9); assert(Math.abs(o.days[1].snow-3) < 1e-9); assert.equal(o.last24.n, 0); assert.equal(o.next5.n, 0); assert(w.last24.n >= 22 && w.next5.n === 120);
+// The National Weather Service counts for two thirds and widens the range
+const {addNws, readHours} = require("./weather.js"), hs = readHours({hourly}, null, "inland"), hit = hs.find(x => x.date === "2027-01-06" && x.snow > 0);
+const b = summarizeHours(addNws(hs, {hours:hs.map(x => ({start:x.start, snow:x === hit ? 3 : 0}))}), -7*3600, now).days[1];
+assert(Math.abs(b.snow-(2*3+11.25)/3) < 0.01); assert.equal(r(b.lo), 3); assert.equal(r(b.hi), 23);
 console.log("ok");

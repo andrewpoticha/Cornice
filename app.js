@@ -8,6 +8,8 @@ const metric = () => S.unit === "cm";
 const amount = cm => { const v = metric() ? cm : cm/2.54; return v < 0.1 ? "0" : v < 0.95 ? "<1" : String(Math.round(v)); };
 const snow = cm => amount(cm) + (metric() ? " cm" : "″");
 const range = w => { if (!w.n) return "–"; const a = amount(w.lo), b = amount(w.hi), u = metric() ? " cm" : "″"; return a === b ? a+u : (a === "<1" ? "0" : a)+"–"+b+u; };
+const whole1 = w => w.n ? snow(w.snow) : "–";
+const spread = w => w.n && amount(w.lo) !== amount(w.hi) ? `<small>${range(w)}</small>` : "";
 const temp = c => Math.round(metric() ? c : c*1.8+32) + "°";
 const wind = k => k == null ? "–" : Math.round(metric() ? k : k/1.609);
 const windUnit = () => metric() ? "km/h" : "mph";
@@ -25,12 +27,14 @@ const STALE = 30*60e3;
 
 async function loadBoard() {
   if (board && Date.now()-boardAt < STALE) return;
+  const nwsAsked = RESORTS.map(r => getNws(r.id).catch(() => null));
   try {
     const raw = await getWeather(RESORTS.map(r => ({lat:r.lat, lon:r.lon, ft:r.mid})));
-    board = RESORTS.map((r,i) => ({...r, w:summarize(raw[i], null, r.climate)})); backup = false;
+    const late = new Promise(ok => setTimeout(ok, 8000, null)), nws = await Promise.all(nwsAsked.map(p => Promise.race([p, late])));
+    board = RESORTS.map((r,i) => ({...r, w:summarizeHours(addNws(readHours(raw[i], null, r.climate), nws[i]), raw[i].utc_offset_seconds)})); backup = false;
   } catch (e) {
     // Open-Meteo is down or over its limit: fall back to the National Weather Service for US resorts
-    const got = await Promise.all(RESORTS.map(r => getNws(r.id).then(n => n && {...r, mid:n.ft, w:summarizeHours(n.hours, n.offset)}).catch(() => null)));
+    const got = await Promise.all(RESORTS.map((r,i) => nwsAsked[i].then(n => n && {...r, mid:n.ft, w:summarizeHours(n.hours, n.offset)})));
     board = got.filter(r => r?.w.days.length); if (!board.length) { board = null; throw e; } backup = true;
   }
   boardAt = Date.now();
@@ -45,36 +49,80 @@ async function loadDetail(r) {
     if (!own?.days.length) throw failure;
     detail = {id:r.id, at:Date.now(), backup:true, nws:own, ft:nws.ft, warnings, base:own, mid:own, summit:own}; return;
   }
-  const [raw, sky] = main;
-  detail = {id:r.id, at:Date.now(), nws:own, ft:nws?.ft, warnings, base:summarize(raw[0],sky,r.climate), mid:summarize(raw[1],sky,r.climate), summit:summarize(raw[2],sky,r.climate)};
+  const [raw, sky] = main, sets = raw.map(x => readHours(x, sky, r.climate));
+  const at = i => summarizeHours(addNws(sets[i], nws, sets[1]), raw[i].utc_offset_seconds);
+  detail = {id:r.id, at:Date.now(), nws:own, ft:nws?.ft, warnings, base:at(0), mid:at(1), summit:at(2)};
 }
 
 const dates = () => { const first = board.map(r => r.w.today).sort()[0]; return Array.from({length:10}, (_,i) => new Date(Date.parse(first)+i*864e5).toISOString().slice(0,10)); };
 const on = (r, d) => r.w.ahead.find(x => x.date === d);
 const shown = r => mapDay ? on(r, mapDay)?.snow || 0 : r.w.first5.snow;
 
+// Map zoom: view.z is the scale over the fitted map, view.x and view.y its offset in pixels
+const view = {z:1, x:0, y:0, max:1, dots:[]};
+function zoomAt(f, cx, cy) {
+  const z = Math.min(view.max, Math.max(1, view.z*f)), r = z/view.z;
+  view.x = cx-(cx-view.x)*r; view.y = cy-(cy-view.y)*r; view.z = z; drawMap();
+}
+// A tap on overlapping resorts zooms until they come apart. Returns false when they already are.
+function openCluster(x, y) {
+  const near = view.dots.filter(d => Math.hypot(d.x-x, d.y-y) < Math.max(22, d.rad)); if (near.length < 2 || view.z >= view.max*.99) return false;
+  const xs = near.map(d => d.x), ys = near.map(d => d.y), svg = $("#map"), W = svg.clientWidth, H = svg.clientHeight;
+  const f = Math.min(view.max/view.z, Math.max(2, Math.min(W*.5/Math.max(1, Math.max(...xs)-Math.min(...xs)), H*.6/Math.max(1, Math.max(...ys)-Math.min(...ys)))));
+  const cx = (Math.max(...xs)+Math.min(...xs))/2, cy = (Math.max(...ys)+Math.min(...ys))/2;
+  view.x += W/2-cx; view.y += H/2-cy; view.x = W/2-(W/2-view.x)*f; view.y = H/2-(H/2-view.y)*f; view.z *= f; drawMap(); return true;
+}
+function mapGestures(svg) {
+  const down = new Map(); let moved = 0;
+  const spot = e => { const b = svg.getBoundingClientRect(); return [e.clientX-b.left, e.clientY-b.top]; };
+  svg.addEventListener("pointerdown", e => { if (!down.size) moved = 0; down.set(e.pointerId, spot(e)); });
+  addEventListener("pointermove", e => {
+    if (!down.has(e.pointerId) || !svg.isConnected) return;
+    const before = [...down.values()], was = down.get(e.pointerId), now = spot(e); down.set(e.pointerId, now);
+    moved += Math.hypot(now[0]-was[0], now[1]-was[1]);
+    if (down.size === 2) {
+      const after = [...down.values()], gap = p => Math.hypot(p[0][0]-p[1][0], p[0][1]-p[1][1]), mid = p => [(p[0][0]+p[1][0])/2, (p[0][1]+p[1][1])/2], a = mid(before), b = mid(after);
+      view.x += b[0]-a[0]; view.y += b[1]-a[1]; zoomAt(gap(after)/Math.max(1, gap(before)), b[0], b[1]);
+    } else if (down.size === 1 && view.z > 1.01 && moved > 5) { view.x += now[0]-was[0]; view.y += now[1]-was[1]; drawMap(); }
+  }, {signal:gone.signal});
+  for (const n of ["pointerup","pointercancel"]) addEventListener(n, e => down.delete(e.pointerId), {signal:gone.signal});
+  svg.addEventListener("touchmove", e => { if (e.touches.length > 1 || view.z > 1.01) e.preventDefault(); }, {passive:false});
+  svg.addEventListener("wheel", e => { if (e.ctrlKey) { e.preventDefault(); zoomAt(Math.exp(-e.deltaY/100), ...spot(e)); } }, {passive:false});
+  svg.addEventListener("dblclick", e => { if (!e.target.closest(".dot")) zoomAt(2.2, ...spot(e)); });
+  svg.addEventListener("dragstart", e => e.preventDefault());
+  // e.detail is 0 for the keyboard, which always opens the resort it is on
+  svg.addEventListener("click", e => { if (moved > 8 || (e.detail && e.target.closest(".dot") && openCluster(...spot(e)))) { e.preventDefault(); tip.hidden = true; } });
+}
+let gone = new AbortController();
+
 function drawMap() {
   const svg = $("#map"); if (!svg) return;
   const W = svg.clientWidth, H = svg.clientHeight, list = board.filter(r => !S.region || r.region === S.region);
   const pts = list.map(r => project(r.lon, r.lat)), xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
   const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
-  const k = Math.min((W-Math.min(150,W*.3))/Math.max(x1-x0,30), (H-90)/Math.max(y1-y0,30)), tx = W/2-k*(x0+x1)/2, ty = H/2-k*(y0+y1)/2;
+  const k0 = Math.min((W-Math.min(150,W*.3))/Math.max(x1-x0,30), (H-90)/Math.max(y1-y0,30));
+  view.max = Math.max(1, 130/k0); view.z = Math.min(view.max, Math.max(1, view.z));
+  view.x = Math.min(0, Math.max(W*(1-view.z), view.x)); view.y = Math.min(0, Math.max(H*(1-view.z), view.y));
+  const k = k0*view.z, tx = (W/2-k0*(x0+x1)/2)*view.z+view.x, ty = (H/2-k0*(y0+y1)/2)*view.z+view.y;
   const dots = list.map((r,i) => ({r, x:pts[i][0]*k+tx, y:pts[i][1]*k+ty, v:shown(r)})).sort((a,b) => b.v-a.v);
+  view.dots = dots;
   dots.forEach(d => d.rad = Math.min(24, 4+2.6*Math.sqrt(d.v/2.54)));
   const taken = [], labels = [];
   for (const d of dots) {
+    if (d.x < 0 || d.x > W || d.y < 0 || d.y > H) continue;
     const text = d.r.name+" "+snow(d.v), w = text.length*7.4;
-    for (const side of [1,-1]) {
-      const box = [side > 0 ? d.x+d.rad+4 : d.x-d.rad-4-w, d.y-10, w, 20];
-      if (box[0] < 2 || box[0]+w > W-2) continue;
+    for (const box of [[d.x+d.rad+4, d.y-10, w], [d.x-d.rad-4-w, d.y-10, w], [d.x-w/2, d.y-d.rad-22, w], [d.x-w/2, d.y+d.rad+2, w]]) {
+      if (box[0] < 2 || box[0]+w > W-2 || (box[0]+w > W-190 && box[1]+20 > H-60)) continue;
       if (taken.some(t => box[0] < t[0]+t[2] && t[0] < box[0]+w && box[1] < t[1]+20 && t[1] < box[1]+20)) continue;
-      if (dots.some(o => o !== d && o.rad > 6 && o.x+o.rad > box[0] && o.x-o.rad < box[0]+w && o.y+o.rad > box[1] && o.y-o.rad < box[1]+20)) continue;
-      taken.push(box); labels.push(`<text x="${box[0]}" y="${d.y+5}">${esc(text)}</text>`); break;
+      if (dots.some(o => o !== d && o.x+o.rad > box[0] && o.x-o.rad < box[0]+w && o.y+o.rad > box[1] && o.y-o.rad < box[1]+20)) continue;
+      taken.push(box); labels.push(`<text x="${box[0]}" y="${box[1]+15}">${esc(text)}</text>`); break;
     }
   }
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-  svg.innerHTML = `<g transform="translate(${tx} ${ty}) scale(${k})">${MAP.land.map(d => `<path class="land" d="${d}"/>`).join("")}<path class="border" d="${MAP.borders}"/></g>`
-    + dots.map(d => `<a class="dot ${mapDay && pow(d.v) ? "pow" : ""}" href="#${d.r.id}" aria-label="${esc(d.r.name)}, ${snow(d.v)}" data-tip="${esc(d.r.name)}\n${snow(d.v)} ${mapDay ? full(mapDay) : "over five days"}"><circle cx="${d.x}" cy="${d.y}" r="${d.rad}"/><circle cx="${d.x}" cy="${d.y}" r="${Math.max(12,d.rad)}" style="fill:transparent;stroke:none"/></a>`).join("") + labels.join("");
+  if (!$("#land")) svg.innerHTML = `<g id="land">${MAP.land.map(d => `<path class="land" d="${d}"/>`).join("")}<path class="border" d="${MAP.borders}"/></g><g id="dots"></g>`;
+  $("#land").setAttribute("transform", `translate(${tx} ${ty}) scale(${k})`);
+  svg.style.touchAction = view.z > 1.01 ? "none" : "pan-y"; $("#zin").disabled = view.z >= view.max*.99; $("#zout").disabled = $("#zall").disabled = view.z <= 1.01;
+  $("#dots").innerHTML = dots.map(d => `<a class="dot ${mapDay && pow(d.v) ? "pow" : ""}" href="#${d.r.id}" aria-label="${esc(d.r.name)}, ${snow(d.v)}" data-tip="${esc(d.r.name)}\n${snow(d.v)} ${mapDay ? full(mapDay) : "over five days"}"><circle cx="${d.x}" cy="${d.y}" r="${d.rad}"/><circle cx="${d.x}" cy="${d.y}" r="${Math.max(12,d.rad)}" style="fill:transparent;stroke:none"/></a>`).join("") + labels.join("");
 }
 
 function drawRows() {
@@ -84,8 +132,8 @@ function drawRows() {
   const col = {first5:"Days 1–5", next5:"Days 6–10", next24:"Next 24 h", last24:"Last 24 h", name:"Days 1–5"}[S.sort], key = S.sort === "name" ? "first5" : S.sort;
   $("#rows").innerHTML = list.length ? `<div class="grid head"><span class="x"></span><span class="x"></span>${ds.map(d => `<span><b>${dow(d)}</b>${num(d)}</span>`).join("")}<span class="x">${col}</span></div>`
     + list.map(r => `<div class="grid r"><button class="star" id="star-${r.id}" data-fav="${r.id}" ${pressed(S.favs.includes(r.id))} aria-label="Favorite ${esc(r.name)}">${S.favs.includes(r.id) ? "★" : "☆"}</button><a class="nm" href="#${r.id}">${esc(r.name)}<small>${r.place}, ${elev(r.mid)}</small></a>`
-      + ds.map(d => { const x = on(r,d); return x ? `<span class="c s${step(x.snow)} ${pow(x.snow) ? "pow" : ""}" data-tip="${esc(r.name)}, ${full(d)}\n${snow(x.snow)}, models say ${range(x)}\n${snow(x.night)} night, ${snow(x.day)} day\n${temp(x.lo_t)} to ${temp(x.hi_t)}">${amount(x.snow)}</span>` : `<span class="c s0">–</span>`; }).join("")
-      + `<span class="tot" aria-label="${col} ${range(r.w[key])}">${range(r.w[key])}</span></div>`).join("")
+      + ds.map(d => { const x = on(r,d); return x ? `<span class="c s${step(x.snow)} ${pow(x.snow) ? "pow" : ""}" data-tip="${esc(r.name)}, ${full(d)}\n${snow(x.snow)}, range ${range(x)}\n${snow(x.night)} night, ${snow(x.day)} day\n${temp(x.lo_t)} to ${temp(x.hi_t)}">${amount(x.snow)}</span>` : `<span class="c s0">–</span>`; }).join("")
+      + `<span class="tot" aria-label="${col} ${whole1(r.w[key])}, range ${range(r.w[key])}">${whole1(r.w[key])}${spread(r.w[key])}</span></div>`).join("")
     : `<p class="empty">${S.onlyFavs && !S.favs.length ? "No favorites yet. Tap the star beside a resort to add it." : "No resorts match. Clear the search or pick another region."}</p>`;
 }
 
@@ -101,14 +149,15 @@ function drawBoard() {
   if (S.region && !regions.includes(S.region)) S.region = "";
   if (mapDay && !ds.includes(mapDay)) mapDay = "";
   const opt = (v,t,s) => `<option value="${esc(v)}" ${v === s ? "selected" : ""}>${esc(t)}</option>`;
-  app.innerHTML = `<section class="band blue hero"><h1>${top.w.first5.snow < 2.54 ? "A dry five days across the map" : `${esc(top.name)} leads the next five days with ${range(top.w.first5)}`}</h1>
+  app.innerHTML = `<section class="band blue hero"><h1>${top.w.first5.snow < 2.54 ? "A dry five days across the map" : `${esc(top.name)} leads the next five days with ${snow(top.w.first5.snow)}`}</h1>
     <div class="row"><div class="seg days" role="group" aria-label="Map period"><button data-day="" ${pressed(!mapDay)}>5 days</button>${ds.map(d => `<button data-day="${d}" ${pressed(d === mapDay)}>${dow(d)} ${num(d)}</button>`).join("")}</div></div>
-    <svg id="map" class="map" role="group" aria-label="Map of forecast snowfall by resort"></svg></section>
+    <div class="mapbox"><svg id="map" class="map" role="group" aria-label="Map of forecast snowfall by resort"></svg><div class="zoom"><button id="zin" data-zoom="2.2" aria-label="Zoom in">+</button><button id="zout" data-zoom="0.4545" aria-label="Zoom out">−</button><button id="zall" data-zoom="0">Show all</button></div></div></section>
     <section class="band alerts" id="alerts" aria-label="Powder alerts"></section>
-    <section class="band"><h2>Ten-day snowfall</h2><p>${backup ? "In" : "Mid-mountain, in"} ${metric() ? "centimeters" : "inches"}. Each day counts snow from 6 pm the evening before to 6 pm. Today counts only what is still to come. ${backup ? "Forecasts are from the National Weather Service, at the elevation shown." : "Cells show the average of four weather models; totals on the right run from the lowest model to the highest."}</p>
+    <section class="band"><h2>Ten-day snowfall</h2><p>${backup ? "In" : "Mid-mountain, in"} ${metric() ? "centimeters" : "inches"}. Each day counts snow from 6 pm the evening before to 6 pm. Today counts only what is still to come. ${backup ? "Forecasts are from the National Weather Service, at the elevation shown." : "Estimates lean low: US resorts follow the National Weather Service first, then four weather models. Small print shows the full range of forecasts."}</p>
     <div class="tools"><label>Find a resort<input id="q" type="search" value="${esc(S.q)}" autocomplete="off"></label><label>Region<select id="region">${opt("","All regions",S.region)}${regions.map(r => opt(r,r,S.region)).join("")}</select></label>
     <label>Sort by<select id="sort">${[["first5","Snow, days 1–5"],["next5","Snow, days 6–10"],["next24","Snow, next 24 hours"],["last24","Snow, last 24 hours"],["name","Name"]].map(o => opt(...o,S.sort)).join("")}</select></label><button id="only" ${pressed(S.onlyFavs)}>★ Favorites</button></div>
     <div id="rows"></div><div class="key" aria-label="Color key">${(metric() ? ["0","<2.5","2.5–8","8–15","15–30","30+"] : ["0","<1","1–3","3–6","6–12","12+"]).map((t,i) => `<span class="s${i}">${t}</span>`).join("")}</div></section>`;
+  gone.abort(); gone = new AbortController(); mapGestures($("#map"));
   drawAlerts(); drawRows(); drawMap(); sizer.disconnect(); sizer.observe($("#map"));
 }
 
@@ -140,14 +189,14 @@ function drawDetail(r) {
   const bar = v => `<i style="height:${v < .1 ? 0 : Math.max(2, v/peak*100)}%"></i>`, fav = S.favs.includes(r.id);
   app.innerHTML = `<section class="band blue"><a class="back" href="#board">All resorts</a><div class="row"><h1>${esc(r.name)}, ${r.place}</h1><button class="star" id="star-${r.id}" style="color:#fff" data-fav="${r.id}" ${pressed(fav)}>${fav ? "★ Favorite" : "☆ Add favorite"}</button></div>
     <div class="row" style="margin-top:10px"><div class="seg" role="group" aria-label="Elevation">${detail.backup ? `<span>Forecast for ${elev(detail.ft)}</span>` : ["base","mid","summit"].map(k => `<button data-level="${k}" ${pressed(k === level)}>${{base:"Base",mid:"Mid",summit:"Summit"}[k]} ${elev(r[k])}</button>`).join("")}</div></div>
-    <div class="stats">${[["Last 24 hours","last24"],["Next 24 hours","next24"],["Days 1–5","first5"],["Days 6–10","next5"]].map(([t,k]) => `<div><b class="big">${range(w[k])}</b><span>${t}</span></div>`).join("")}</div>
+    <div class="stats">${[["Last 24 hours","last24"],["Next 24 hours","next24"],["Days 1–5","first5"],["Days 6–10","next5"]].map(([t,k]) => `<div><b class="big">${whole1(w[k])}</b><span>${t}${w[k].n && amount(w[k].lo) !== amount(w[k].hi) ? `<br>Range ${range(w[k])}` : ""}</span></div>`).join("")}</div>
     <p class="best">${best && best.fresh >= 2.54 ? `Best morning: ${full(best.date)}, with ${snow(best.fresh)} new by 9 am and gusts to ${wind(best.gust)} ${windUnit()}.` : "No morning in the forecast has more than a dusting of new snow."}</p></section>
     ${detail.warnings?.length ? `<section class="band alerts" aria-label="Official warnings">${detail.warnings.map(a => `<a href="https://forecast.weather.gov/MapClick.php?lat=${r.lat}&lon=${r.lon}">${esc(a.event)}${a.ends ? ` until ${esc(new Date(a.ends).toLocaleString("en-US", {timeZone:NWS_GRIDS[r.id][4], weekday:"short", month:"short", day:"numeric", hour:"numeric"}))}` : ""}</a>`).join("")}</section>` : ""}
     ${detail.warnings === null ? `<section class="band" style="padding-bottom:0"><p>Official warnings couldn't be loaded. Check <a href="https://www.weather.gov">weather.gov</a>.</p></section>` : ""}
     <section class="band"><h2>Snow by night and day</h2><div class="legend"><span><i style="background:var(--night)"></i>Night, 6 pm to 6 am</span><span><i style="background:var(--day)"></i>Day, 6 am to 6 pm</span><span>Faded bars are past days, as modeled. Today includes snow already fallen.</span></div>
-    <div class="bars" style="--n:${all.length}">${all.map(d => `<button id="d-${d.date}" data-pick="${d.date}" class="${d.date < w.today ? "past" : ""}" ${pressed(d === sel)} aria-label="${full(d.date)}: ${snow(d.night)} night, ${snow(d.day)} day" data-tip="${full(d.date)}\nNight ${snow(d.night)}, day ${snow(d.day)}\nModels say ${range(d)}\n${temp(d.lo_t)} to ${temp(d.hi_t)}"><b>${step(d.snow) ? amount(d.snow) : ""}</b><span class="pair">${bar(d.night)}${bar(d.day)}</span>${d.date === w.today ? "<strong>Now</strong>" : innerWidth < 760 ? dow(d.date)[0] : dow(d.date)}<br>${num(d.date)}</button>`).join("")}</div></section>
-    <section class="band" style="padding-top:0"><h2>${full(sel.date)}: ${range(sel)}</h2>${official(sel)}<div class="scroll"><table><thead><tr><th>From</th><th>Sky</th><th>Snow</th><th>Temp</th><th>Wind, gust (${windUnit()})</th><th>Freezing level</th></tr></thead><tbody>${blocks.map(b => { const m = b[1] || b[0]; return `<tr><td>${hr(b[0])}</td><td>${sky(b)}</td><td><b>${snow(b.reduce((s,x) => s+x.snow, 0))}</b></td><td>${temp(m.t)}</td><td>${m.dir == null ? "" : ["N","NE","E","SE","S","SW","W","NW"][Math.round(m.dir/45)%8]} ${wind(m.wind)}, ${wind(Math.max(...b.map(x => x.gust || 0)))}</td><td>${high(m.frz)}</td></tr>`; }).join("")}</tbody></table></div></section>
-    ${detail.backup ? "" : `<section class="band" style="padding-top:0"><h2>What each forecast says for days 1–5</h2>${lines.map(([name,v]) => { return `<div class="model"><span>${name}</span><span class="track"><i style="width:${v == null ? 0 : v/Math.max(2.54, ...lines.map(l => l[1] || 0))*100}%"></i></span><b>${v == null ? "No data" : snow(v)}</b></div>`; }).join("")}<p>The closer they agree, the more you can trust the total.${five ? ` The National Weather Service forecast is for ${elev(detail.ft)} and is adjusted by its forecasters. It is not part of the average.` : ""}</p></section>`}`;
+    <div class="bars" style="--n:${all.length}">${all.map(d => `<button id="d-${d.date}" data-pick="${d.date}" class="${d.date < w.today ? "past" : ""}" ${pressed(d === sel)} aria-label="${full(d.date)}: ${snow(d.night)} night, ${snow(d.day)} day" data-tip="${full(d.date)}\nNight ${snow(d.night)}, day ${snow(d.day)}\nRange ${range(d)}\n${temp(d.lo_t)} to ${temp(d.hi_t)}"><b>${step(d.snow) ? amount(d.snow) : ""}</b><span class="pair">${bar(d.night)}${bar(d.day)}</span>${d.date === w.today ? "<strong>Now</strong>" : innerWidth < 760 ? dow(d.date)[0] : dow(d.date)}<br>${num(d.date)}</button>`).join("")}</div></section>
+    <section class="band" style="padding-top:0"><h2>${full(sel.date)}: ${snow(sel.snow)}</h2>${official(sel)}<div class="scroll"><table><thead><tr><th>From</th><th>Sky</th><th>Snow</th><th>Temp</th><th>Wind, gust (${windUnit()})</th><th>Freezing level</th></tr></thead><tbody>${blocks.map(b => { const m = b[1] || b[0]; return `<tr><td>${hr(b[0])}</td><td>${sky(b)}</td><td><b>${snow(b.reduce((s,x) => s+x.snow, 0))}</b></td><td>${temp(m.t)}</td><td>${m.dir == null ? "" : ["N","NE","E","SE","S","SW","W","NW"][Math.round(m.dir/45)%8]} ${wind(m.wind)}, ${wind(Math.max(...b.map(x => x.gust || 0)))}</td><td>${high(m.frz)}</td></tr>`; }).join("")}</tbody></table></div></section>
+    ${detail.backup ? "" : `<section class="band" style="padding-top:0"><h2>What each forecast says for days 1–5</h2>${lines.map(([name,v]) => { return `<div class="model"><span>${name}</span><span class="track"><i style="width:${v == null ? 0 : v/Math.max(2.54, ...lines.map(l => l[1] || 0))*100}%"></i></span><b>${v == null ? "No data" : snow(v)}</b></div>`; }).join("")}<p>The closer they agree, the more you can trust the total.${five ? ` The National Weather Service forecast is for ${elev(detail.ft)} and is adjusted by its forecasters, so it counts for two thirds of our estimate.` : ""} Models lean toward the lowest.</p></section>`}`;
 }
 
 let turn = 0;
@@ -174,6 +223,7 @@ document.addEventListener("click", e => {
   else if (d.fav) { S.favs = S.favs.includes(d.fav) ? S.favs.filter(x => x !== d.fav) : [...S.favs, d.fav]; save(); if ($("#rows")) { drawRows(); drawAlerts(); $("#"+b.id)?.focus({preventScroll:true}); } else redraw("#"+b.id); }
   else if (d.alert) { const u = metric() ? 5 : 2.54, n = Math.round(S.alertCm/u)+(+d.alert); S.alertCm = Math.min(76.2, Math.max(u, n*u)); save(); drawAlerts(); drawRows(); drawMap(); $("#"+b.id).focus(); }
   else if ("day" in d) { mapDay = d.day; document.querySelectorAll("[data-day]").forEach(x => x.setAttribute("aria-pressed", x === b)); drawMap(); }
+  else if (d.zoom) { const m = $("#map"); if (+d.zoom) zoomAt(+d.zoom, m.clientWidth/2, m.clientHeight/2); else { view.z = 1; drawMap(); } }
   else if (d.level) { level = d.level; redraw(`[data-level=${level}]`); }
   else if (d.pick) { picked = d.pick; redraw("#"+b.id); }
   else if (b.id === "only") { S.onlyFavs = !S.onlyFavs; save(); b.setAttribute("aria-pressed", S.onlyFavs); drawRows(); }
@@ -181,7 +231,7 @@ document.addEventListener("click", e => {
 });
 document.addEventListener("input", e => {
   const id = e.target.id; if (!["q","region","sort"].includes(id)) return;
-  S[id] = e.target.value; save(); drawRows(); if (id === "region") drawMap();
+  S[id] = e.target.value; save(); drawRows(); if (id === "region") { view.z = 1; drawMap(); }
 });
 
 const tip = document.body.appendChild(Object.assign(document.createElement("div"), {id:"tip", hidden:true}));
