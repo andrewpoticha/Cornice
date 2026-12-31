@@ -3,9 +3,16 @@ const AHEAD = 10, HOUR = 3600e3;
 const MODELS = [["gfs_seamless","GFS, United States"],["ecmwf_ifs025","ECMWF, Europe"],["icon_seamless","ICON, Germany"],["gem_seamless","GEM, Canada"]];
 const SKY = ["cloud_cover","wind_speed_10m","wind_gusts_10m","wind_direction_10m","freezing_level_height"];
 
+// Fetch that gives up after 20 seconds, with errors a person can act on
+async function load(url) {
+  const stop = new AbortController(), timer = setTimeout(() => stop.abort(), 20000);
+  try { const res = await fetch(url, {signal:stop.signal}); return {ok:res.ok, status:res.status, body:await res.json().catch(() => ({}))}; }
+  catch { throw new Error(stop.signal.aborted ? "The weather service took too long to answer. Try again in a minute." : "The weather service could not be reached. Check your connection, then try again."); }
+  finally { clearTimeout(timer); }
+}
 async function ask(params) {
-  const res = await fetch("https://api.open-meteo.com/v1/forecast?" + new URLSearchParams({...params, timezone:"auto"}));
-  const body = await res.json().catch(() => ({}));
+  const res = await load("https://api.open-meteo.com/v1/forecast?" + new URLSearchParams({...params, timezone:"auto"}));
+  const body = res.body;
   if (!res.ok) throw new Error(body.reason || "The weather service answered with error " + res.status);
   return Array.isArray(body) ? body : [body];
 }
@@ -38,19 +45,49 @@ function snowCm(mm, t) {
 
 const mean = a => a.reduce((s,x) => s+x, 0)/a.length;
 
+const stamp = start => { const hr = new Date(start).getUTCHours(); return {start, date:new Date(start+6*HOUR).toISOString().slice(0,10), night:hr >= 18 || hr < 6}; };
+
 // One entry per hour, in resort-local time treated as UTC, which keeps the viewer's time zone out of it
 function readHours(raw, sky) {
   const h = raw.hourly, at = new Map((sky?.hourly.time || []).map((t,i) => [t,i])), out = [];
   for (let i = 1; i < h.time.length; i++) {
     const runs = MODELS.map(([m]) => { const t = h["temperature_2m_"+m]?.[i], mm = h["precipitation_"+m]?.[i]; return t == null || mm == null ? null : {t, mm, snow:snowCm(mm,t)}; });
     const have = runs.filter(Boolean); if (!have.length) continue;
-    const start = Date.parse(h.time[i-1] + "Z"), hr = new Date(start).getUTCHours(), k = at.get(h.time[i]);  // precipitation covers the hour before its timestamp
+    const start = Date.parse(h.time[i-1] + "Z"), k = at.get(h.time[i]);  // precipitation covers the hour before its timestamp
     const extra = v => k == null ? null : sky.hourly[v][k];
-    out.push({start, date:new Date(start+6*HOUR).toISOString().slice(0,10), night:hr >= 18 || hr < 6,
+    out.push({...stamp(start),
       t:mean(have.map(r => r.t)), mm:mean(have.map(r => r.mm)), snow:mean(have.map(r => r.snow)), by:runs.map(r => r && r.snow),
       cloud:extra("cloud_cover"), wind:extra("wind_speed_10m"), gust:extra("wind_gusts_10m"), dir:extra("wind_direction_10m"), frz:extra("freezing_level_height")});
   }
   return out;
+}
+
+// National Weather Service forecast, adjusted by local forecasters. US only, one elevation per resort, three to seven days.
+async function getNws(id) {
+  if (DATA_MODE === "sample" || !NWS_GRIDS[id]) return null;
+  const [office,x,y,ft,zone] = NWS_GRIDS[id], res = await load(`https://api.weather.gov/gridpoints/${office}/${x},${y}`);
+  if (!res.ok) throw new Error("The National Weather Service answered with error " + res.status);
+  return {ft, ...readNws(res.body.properties, zone)};
+}
+async function getWarnings(p) {
+  if (DATA_MODE === "sample") return [];
+  const res = await load(`https://api.weather.gov/alerts/active?point=${p.lat},${p.lon}`);
+  return res.ok ? res.body.features.map(f => ({event:f.properties.event, ends:f.properties.ends || f.properties.expires})) : [];
+}
+function readNws(g, zone, nowMs = Date.now()) {
+  const local = Object.fromEntries(new Intl.DateTimeFormat("en-US", {timeZone:zone, hourCycle:"h23", year:"numeric", month:"numeric", day:"numeric", hour:"numeric", minute:"numeric"}).formatToParts(nowMs).map(p => [p.type, +p.value]));
+  const offset = Math.round((Date.UTC(local.year, local.month-1, local.day, local.hour, local.minute)-nowMs)/60e3)*60;
+  // Values cover spans such as 2026-12-31T12:00:00+00:00/PT6H. Amounts are spread evenly over their span.
+  const spread = (key, amount) => { const out = new Map();
+    for (const {validTime, value} of g[key]?.values || []) {
+      const [from, span] = validTime.split("/"), m = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?)?/.exec(span), n = (m[1] || 0)*24 + +(m[2] || 0);
+      if (value != null) for (let i = 0; i < n; i++) out.set(Date.parse(from)+i*HOUR, amount ? value/n : value);
+    } return out; };
+  const snow = spread("snowfallAmount", true), mm = spread("quantitativePrecipitation", true), t = spread("temperature");
+  const [cloud,wind,gust,dir] = ["skyCover","windSpeed","windGust","windDirection"].map(k => spread(k));
+  const hours = [...snow].filter(([at]) => t.has(at)).sort((a,b) => a[0]-b[0]).map(([at,v]) => ({...stamp(at+offset*1000), t:t.get(at), mm:mm.get(at) || 0, snow:v/10, by:MODELS.map(() => null),
+    cloud:cloud.get(at) ?? null, wind:wind.get(at) ?? null, gust:gust.get(at) ?? null, dir:dir.get(at) ?? null, frz:null}));
+  return {hours, offset};
 }
 
 // Total snow over some hours: the average, each model's own total, and the lowest and highest.
@@ -59,24 +96,27 @@ function tally(hours) {
   const snow = hours.reduce((s,x) => s+x.snow, 0);
   const by = MODELS.map((_,m) => { const a = hours.filter(x => x.by[m] != null); return a.length && a.length >= hours.length*.9 ? a.reduce((s,x) => s+x.by[m], 0) : null; });
   const have = by.filter(v => v != null);
-  return {snow, by, lo:Math.min(snow, ...have), hi:Math.max(snow, ...have)};
+  return {n:hours.length, snow, by, lo:Math.min(snow, ...have), hi:Math.max(snow, ...have)};
 }
 
 // A ski day runs 6 pm to 6 pm, so overnight snow counts toward the day you ski it.
-function summarize(raw, sky, nowMs = Date.now()) {
-  const hours = readHours(raw, sky), now = nowMs + raw.utc_offset_seconds*1000;
+const summarize = (raw, sky, nowMs) => summarizeHours(readHours(raw, sky), raw.utc_offset_seconds, nowMs);
+function summarizeHours(hours, offset, nowMs = Date.now()) {
+  const now = nowMs + offset*1000;
   const today = new Date(now + 6*HOUR).toISOString().slice(0,10), byDate = new Map();
   for (const x of hours) (byDate.get(x.date) || byDate.set(x.date, []).get(x.date)).push(x);
   const sum = a => a.reduce((s,x) => s+x.snow, 0);
   const day = (date,a) => ({date, hours:a, ...tally(a), night: sum(a.filter(x => x.night)), day: sum(a.filter(x => !x.night)),
     hi_t: Math.max(...a.map(x => x.t)), lo_t: Math.min(...a.map(x => x.t))});
-  const all = [...byDate].filter(([,a]) => a.length >= 20).map(([date,a]) => day(date,a));
+  const all = [...byDate].filter(([date,a]) => a.length >= 20 || date === today).map(([date,a]) => day(date,a));
   const k = all.findIndex(d => d.date === today), days = all.slice(k, k+AHEAD);
   // ahead: the same days, but today holds only the snow still to come
   const ahead = days.map((d,i) => i ? d : day(d.date, d.hours.filter(x => x.start+HOUR > now)));
   const span = (a,b) => tally(hours.filter(x => x.start >= now+a*HOUR && x.start < now+b*HOUR));
-  return {today, past: all.slice(Math.max(0,k-5), k), days, ahead, last24: span(-24,0), next24: span(0,24),
-    first5: tally(ahead.slice(0,5).flatMap(d => d.hours)), next5: tally(ahead.slice(5).flatMap(d => d.hours))};
+  // A period with hours missing counts as no data, not as a low total
+  const whole = (t, least) => t.n >= least ? t : {...tally([]), n:0};
+  return {today, past: all.slice(Math.max(0,k-5), k), days, ahead, last24: whole(span(-24,0), 22), next24: span(0,24),
+    first5: tally(ahead.slice(0,5).flatMap(d => d.hours)), next5: whole(tally(ahead.slice(5).flatMap(d => d.hours)), 110)};
 }
 
 // Invented but plausible weather in the same shape as the live response: four storms crossing from the west.
@@ -104,4 +144,4 @@ function sampleResponse({lat, lon, ft}, past, ahead) {
   }
   return {utc_offset_seconds: off, hourly};
 }
-if (typeof module !== "undefined") module.exports = {MODELS, snowCm, summarize, readHours, tally};
+if (typeof module !== "undefined") module.exports = {MODELS, snowCm, summarize, summarizeHours, readHours, readNws, tally};

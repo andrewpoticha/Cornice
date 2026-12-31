@@ -7,8 +7,9 @@ function compare(ids, raw, reports) {
       const t = tally(a); return [{id, date, reported, est:t.snow/2.54, by:t.by.map(v => v == null ? null : v/2.54)}]; }); });
 }
 if (typeof document !== "undefined") (async () => {
-  const $ = id => document.getElementById(id), r0 = v => v == null ? "–" : Math.round(v), names = ["Cornice blend", ...MODELS.map(m => m[1])];
+  const $ = id => document.getElementById(id);
   try {
+    const r0 = v => v == null ? "–" : Math.round(v), names = ["Cornice blend", ...MODELS.map(m => m[1])];
     const ids = Object.keys(REPORTS), dates = ids.flatMap(id => Object.keys(REPORTS[id])).sort();
     const past = Math.min(92, Math.ceil((Date.now()-Date.parse(dates[0]))/864e5)+2);
     const raw = await getWeather(ids.map(id => { const r = RESORTS.find(x => x.id === id); return {lat:r.lat, lon:r.lon, ft:r.mid}; }), past, 1);
@@ -22,5 +23,5 @@ if (typeof document !== "undefined") (async () => {
     $("out").innerHTML = `<h2>Snow estimated, as a share of snow reported</h2>${names.map((n,m) => `<div class="model"><span>${n}</span><span class="track"><i style="width:${(scores[m].pct || 0)/top*100}%"></i></span><b>${isFinite(scores[m].pct) ? scores[m].pct+"%" : "No data"}</b></div>`).join("")}<p>100% is a perfect total. Average miss for a single day: ${names.map((n,m) => `${n.split(",")[0]} ${isFinite(scores[m].miss) ? scores[m].miss.toFixed(1)+"″" : "–"}`).join(", ")}.</p>
       <h2 style="margin-top:32px">By resort</h2>${table("Resort", ids.map(id => { const a = rows.filter(x => x.id === id); return line(RESORTS.find(r => r.id === id).name, add(a, x => x.reported), names.map((_,m) => a.length && a.every(x => pick(x,m) != null) ? add(a, x => pick(x,m)) : null)); }).join(""))}
       <h2 style="margin-top:32px">By day</h2>${table("Day", rows.filter(x => x.reported || x.est >= .5).map(x => line(RESORTS.find(r => r.id === x.id).name+", "+x.date.slice(5), x.reported, names.map((_,m) => pick(x,m)))).join(""))}`;
-  } catch (e) { console.error(e); $("head").textContent = "The check didn't load"; $("note").textContent = e instanceof TypeError ? "The weather service could not be reached. Check your connection and reload." : e.message; }
+  } catch (e) { console.error(e); $("head").textContent = "The check didn't load"; $("note").textContent = e instanceof ReferenceError ? "Your browser is holding an older copy of the app. Wait ten minutes, then reload." : e.message; }
 })();
