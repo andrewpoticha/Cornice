@@ -52,7 +52,8 @@ const RESORTS = [
 ["sugarloaf","Sugarloaf","ME","East",45.031,-70.313,1420,4240],
 ["tremblant","Tremblant","QC","East",46.210,-74.585,870,2870]
 ].map(([id,name,place,region,lat,lon,base,summit]) =>
-  ({id,name,place,region,lat,lon,base,summit,mid:Math.round((base+summit)/2)}));
+  ({id,name,place,region,lat,lon,base,summit,
+    climate:["California","Pacific Northwest"].includes(region) || id === "whistler" ? "coastal" : "inland", mid:Math.round((base+summit)/2)}));
 
 // Albers equal-area conic, used by both the app and tools/build-map.js
 function project(lon, lat) {

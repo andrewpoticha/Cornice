@@ -27,7 +27,7 @@ async function loadBoard() {
   if (board && Date.now()-boardAt < STALE) return;
   try {
     const raw = await getWeather(RESORTS.map(r => ({lat:r.lat, lon:r.lon, ft:r.mid})));
-    board = RESORTS.map((r,i) => ({...r, w:summarize(raw[i])})); backup = false;
+    board = RESORTS.map((r,i) => ({...r, w:summarize(raw[i], null, r.climate)})); backup = false;
   } catch (e) {
     // Open-Meteo is down or over its limit: fall back to the National Weather Service for US resorts
     const got = await Promise.all(RESORTS.map(r => getNws(r.id).then(n => n && {...r, mid:n.ft, w:summarizeHours(n.hours, n.offset)}).catch(() => null)));
@@ -46,7 +46,7 @@ async function loadDetail(r) {
     detail = {id:r.id, at:Date.now(), backup:true, nws:own, ft:nws.ft, warnings, base:own, mid:own, summit:own}; return;
   }
   const [raw, sky] = main;
-  detail = {id:r.id, at:Date.now(), nws:own, ft:nws?.ft, warnings, base:summarize(raw[0],sky), mid:summarize(raw[1],sky), summit:summarize(raw[2],sky)};
+  detail = {id:r.id, at:Date.now(), nws:own, ft:nws?.ft, warnings, base:summarize(raw[0],sky,r.climate), mid:summarize(raw[1],sky,r.climate), summit:summarize(raw[2],sky,r.climate)};
 }
 
 const dates = () => { const first = board.map(r => r.w.today).sort()[0]; return Array.from({length:10}, (_,i) => new Date(Date.parse(first)+i*864e5).toISOString().slice(0,10)); };

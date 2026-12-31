@@ -30,17 +30,18 @@ async function getSky(p, past, ahead = AHEAD+2) {
   return (await ask({latitude:p.lat, longitude:p.lon, hourly:SKY.join(","), past_days:past, forecast_days:ahead}))[0];
 }
 
-// Snow in cm from an hour's precipitation (mm) and temperature (C). Colder snow is fluffier.
-// Ratios are set for snow as measured on a stake, after settling and wind, not for loose flakes.
-function snowCm(mm, t) {
-  const share = Math.min(1, Math.max(0, (1.7-t)/2.2));
-  const curve = [[-30,8],[-18,11],[-12,12],[-5,9],[-1,7],[2,5]];
-  let ratio = t <= -30 ? 8 : 5;
-  for (let i = 1; i < curve.length; i++) {
-    const [a,x] = curve[i-1], [b,y] = curve[i];
-    if (t > a && t <= b) ratio = x + (y-x)*(t-a)/(b-a);
-  }
-  return mm*ratio/10*share;
+// Snow in cm from an hour's precipitation (mm) and temperature (C). Colder snow is fluffier, and at any
+// temperature inland snow is fluffier than coastal snow. Fitted to the National Weather Service's snow and
+// water forecasts for 44 US resorts on 2026-12-31 (365 six-hour periods). The East had no snow in that sample.
+const CLIMATES = {
+  inland: {ratio:[[-18,16],[-9,15],[-5,13.5],[-1,11]], rain:3.5, mix:3.5},
+  coastal: {ratio:[[-18,14],[-9,12],[-5,11],[-1,10]], rain:2.5, mix:3}
+};
+function snowCm(mm, t, climate = "inland") {
+  const {ratio:c, rain, mix} = CLIMATES[climate], share = Math.min(1, Math.max(0, (rain-t)/mix));
+  const i = c.findIndex(p => t <= p[0]);
+  const r = i === 0 ? c[0][1] : i < 0 ? c.at(-1)[1] : c[i-1][1] + (c[i][1]-c[i-1][1])*(t-c[i-1][0])/(c[i][0]-c[i-1][0]);
+  return mm*r/10*share;
 }
 
 const mean = a => a.reduce((s,x) => s+x, 0)/a.length;
@@ -48,10 +49,10 @@ const mean = a => a.reduce((s,x) => s+x, 0)/a.length;
 const stamp = start => { const hr = new Date(start).getUTCHours(); return {start, date:new Date(start+6*HOUR).toISOString().slice(0,10), night:hr >= 18 || hr < 6}; };
 
 // One entry per hour, in resort-local time treated as UTC, which keeps the viewer's time zone out of it
-function readHours(raw, sky) {
+function readHours(raw, sky, climate) {
   const h = raw.hourly, at = new Map((sky?.hourly.time || []).map((t,i) => [t,i])), out = [];
   for (let i = 1; i < h.time.length; i++) {
-    const runs = MODELS.map(([m]) => { const t = h["temperature_2m_"+m]?.[i], mm = h["precipitation_"+m]?.[i]; return t == null || mm == null ? null : {t, mm, snow:snowCm(mm,t)}; });
+    const runs = MODELS.map(([m]) => { const t = h["temperature_2m_"+m]?.[i], mm = h["precipitation_"+m]?.[i]; return t == null || mm == null ? null : {t, mm, snow:snowCm(mm,t,climate)}; });
     const have = runs.filter(Boolean); if (!have.length) continue;
     const start = Date.parse(h.time[i-1] + "Z"), k = at.get(h.time[i]);  // precipitation covers the hour before its timestamp
     const extra = v => k == null ? null : sky.hourly[v][k];
@@ -107,7 +108,7 @@ function tally(hours) {
 }
 
 // A ski day runs 6 pm to 6 pm, so overnight snow counts toward the day you ski it.
-const summarize = (raw, sky, nowMs) => summarizeHours(readHours(raw, sky), raw.utc_offset_seconds, nowMs);
+const summarize = (raw, sky, climate, nowMs) => summarizeHours(readHours(raw, sky, climate), raw.utc_offset_seconds, nowMs);
 function summarizeHours(hours, offset, nowMs = Date.now()) {
   const now = nowMs + offset*1000;
   const today = new Date(now + 6*HOUR).toISOString().slice(0,10), byDate = new Map();

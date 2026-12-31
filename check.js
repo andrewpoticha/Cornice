@@ -1,6 +1,6 @@
 // For each resort-day in reports.js: what was reported, and what each model gives for the 24 hours to 6 am. Inches.
 function compare(ids, raw, reports) {
-  return ids.flatMap((id,i) => { const hours = readHours(raw[i]);
+  return ids.flatMap((id,i) => { const hours = readHours(raw[i], null, RESORTS.find(r => r.id === id).climate);
     return Object.entries(reports[id]).flatMap(([date, reported]) => {
       const end = Date.parse(date+"T06:00Z"), a = hours.filter(x => x.start >= end-24*HOUR && x.start < end);
       if (a.length < 24) return [];
