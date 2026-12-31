@@ -1,6 +1,6 @@
 # Cornice
 
-A ski snow-forecast web app: map, ten-day grid for 47 North American resorts, favorites, powder-day threshold, and resort pages with night/day snow, three elevations and hourly weather. Plain HTML, CSS and JavaScript with no build step.
+A ski snow-forecast web app: map, ten-day grid for 51 North American resorts, favorites, powder-day threshold, and resort pages with night/day snow, three elevations and hourly weather. Plain HTML, CSS and JavaScript with no build step.
 
 Run it: `python3 -m http.server 8000`, then open http://localhost:8000
 
