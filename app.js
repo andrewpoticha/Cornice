@@ -7,6 +7,7 @@ const esc = s => String(s).replace(/[&<>"']/g, c => "&#"+c.charCodeAt(0)+";");
 const metric = () => S.unit === "cm";
 const amount = cm => { const v = metric() ? cm : cm/2.54; return v < 0.1 ? "0" : v < 0.95 ? "<1" : String(Math.round(v)); };
 const snow = cm => amount(cm) + (metric() ? " cm" : "″");
+const range = w => { const a = amount(w.lo), b = amount(w.hi), u = metric() ? " cm" : "″"; return a === b ? a+u : (a === "<1" ? "0" : a)+"–"+b+u; };
 const temp = c => Math.round(metric() ? c : c*1.8+32) + "°";
 const wind = k => k == null ? "–" : Math.round(metric() ? k : k/1.609);
 const windUnit = () => metric() ? "km/h" : "mph";
@@ -29,13 +30,13 @@ async function loadBoard() {
 }
 async function loadDetail(r) {
   if (detail.id === r.id && Date.now()-detail.at < STALE) return;
-  const raw = await getWeather(["base","mid","summit"].map(k => ({lat:r.lat, lon:r.lon, ft:r[k]})));
-  detail = {id:r.id, at:Date.now(), base:summarize(raw[0]), mid:summarize(raw[1]), summit:summarize(raw[2])};
+  const [raw, sky] = await Promise.all([getWeather(["base","mid","summit"].map(k => ({lat:r.lat, lon:r.lon, ft:r[k]})), 7), getSky({lat:r.lat, lon:r.lon, ft:r.mid}, 7)]);
+  detail = {id:r.id, at:Date.now(), base:summarize(raw[0],sky), mid:summarize(raw[1],sky), summit:summarize(raw[2],sky)};
 }
 
 const dates = () => { const first = board.map(r => r.w.today).sort()[0]; return Array.from({length:10}, (_,i) => new Date(Date.parse(first)+i*864e5).toISOString().slice(0,10)); };
 const on = (r, d) => r.w.ahead.find(x => x.date === d);
-const shown = r => mapDay ? on(r, mapDay)?.snow || 0 : r.w.first5;
+const shown = r => mapDay ? on(r, mapDay)?.snow || 0 : r.w.first5.snow;
 
 function drawMap() {
   const svg = $("#map"); if (!svg) return;
@@ -64,12 +65,12 @@ function drawMap() {
 function drawRows() {
   const ds = dates(), q = S.q.trim().toLowerCase();
   const list = board.filter(r => (!S.region || r.region === S.region) && (!S.onlyFavs || S.favs.includes(r.id)) && (!q || (r.name+" "+r.place).toLowerCase().includes(q)));
-  list.sort((a,b) => S.sort === "name" ? a.name.localeCompare(b.name) : b.w[S.sort]-a.w[S.sort]);
+  list.sort((a,b) => S.sort === "name" ? a.name.localeCompare(b.name) : b.w[S.sort].snow-a.w[S.sort].snow);
   const col = {first5:"Days 1–5", next5:"Days 6–10", next24:"Next 24 h", last24:"Last 24 h", name:"Days 1–5"}[S.sort], key = S.sort === "name" ? "first5" : S.sort;
   $("#rows").innerHTML = list.length ? `<div class="grid head"><span class="x"></span><span class="x"></span>${ds.map(d => `<span><b>${dow(d)}</b>${num(d)}</span>`).join("")}<span class="x">${col}</span></div>`
     + list.map(r => `<div class="grid r"><button class="star" id="star-${r.id}" data-fav="${r.id}" ${pressed(S.favs.includes(r.id))} aria-label="Favorite ${esc(r.name)}">${S.favs.includes(r.id) ? "★" : "☆"}</button><a class="nm" href="#${r.id}">${esc(r.name)}<small>${r.place}, ${elev(r.mid)}</small></a>`
-      + ds.map(d => { const x = on(r,d); return x ? `<span class="c s${step(x.snow)} ${pow(x.snow) ? "pow" : ""}" data-tip="${esc(r.name)}, ${full(d)}\n${snow(x.snow)} (${snow(x.night)} night, ${snow(x.day)} day)\n${temp(x.lo)} to ${temp(x.hi)}, gusts ${wind(x.gust)} ${windUnit()}">${amount(x.snow)}</span>` : `<span class="c s0">–</span>`; }).join("")
-      + `<span class="tot" aria-label="${col} ${snow(r.w[key])}">${snow(r.w[key])}</span></div>`).join("")
+      + ds.map(d => { const x = on(r,d); return x ? `<span class="c s${step(x.snow)} ${pow(x.snow) ? "pow" : ""}" data-tip="${esc(r.name)}, ${full(d)}\n${snow(x.snow)}, models say ${range(x)}\n${snow(x.night)} night, ${snow(x.day)} day\n${temp(x.lo_t)} to ${temp(x.hi_t)}">${amount(x.snow)}</span>` : `<span class="c s0">–</span>`; }).join("")
+      + `<span class="tot" aria-label="${col} ${range(r.w[key])}">${range(r.w[key])}</span></div>`).join("")
     : `<p class="empty">${S.onlyFavs && !S.favs.length ? "No favorites yet. Tap the star beside a resort to add it." : "No resorts match. Clear the search or pick another region."}</p>`;
 }
 
@@ -81,14 +82,14 @@ function drawAlerts() {
 }
 
 function drawBoard() {
-  const top = [...board].sort((a,b) => b.w.first5-a.w.first5)[0], ds = dates(), regions = [...new Set(RESORTS.map(r => r.region))];
+  const top = [...board].sort((a,b) => b.w.first5.snow-a.w.first5.snow)[0], ds = dates(), regions = [...new Set(RESORTS.map(r => r.region))];
   if (mapDay && !ds.includes(mapDay)) mapDay = "";
   const opt = (v,t,s) => `<option value="${esc(v)}" ${v === s ? "selected" : ""}>${esc(t)}</option>`;
-  app.innerHTML = `<section class="band blue hero"><h1>${top.w.first5 < 2.54 ? "A dry five days across the map" : `${esc(top.name)} leads the next five days with ${snow(top.w.first5)}`}</h1>
+  app.innerHTML = `<section class="band blue hero"><h1>${top.w.first5.snow < 2.54 ? "A dry five days across the map" : `${esc(top.name)} leads the next five days with ${range(top.w.first5)}`}</h1>
     <div class="row"><div class="seg days" role="group" aria-label="Map period"><button data-day="" ${pressed(!mapDay)}>5 days</button>${ds.map(d => `<button data-day="${d}" ${pressed(d === mapDay)}>${dow(d)} ${num(d)}</button>`).join("")}</div></div>
     <svg id="map" class="map" role="group" aria-label="Map of forecast snowfall by resort"></svg></section>
     <section class="band alerts" id="alerts" aria-label="Powder alerts"></section>
-    <section class="band"><h2>Ten-day snowfall</h2><p>Mid-mountain, in ${metric() ? "centimeters" : "inches"}. Each day counts snow from 6 pm the evening before to 6 pm. Today counts only what is still to come.</p>
+    <section class="band"><h2>Ten-day snowfall</h2><p>Mid-mountain, in ${metric() ? "centimeters" : "inches"}. Each day counts snow from 6 pm the evening before to 6 pm. Today counts only what is still to come. Cells show the average of four weather models; totals on the right run from the lowest model to the highest.</p>
     <div class="tools"><label>Find a resort<input id="q" type="search" value="${esc(S.q)}" autocomplete="off"></label><label>Region<select id="region">${opt("","All regions",S.region)}${regions.map(r => opt(r,r,S.region)).join("")}</select></label>
     <label>Sort by<select id="sort">${[["first5","Snow, days 1–5"],["next5","Snow, days 6–10"],["next24","Snow, next 24 hours"],["last24","Snow, last 24 hours"],["name","Name"]].map(o => opt(...o,S.sort)).join("")}</select></label><button id="only" ${pressed(S.onlyFavs)}>★ Favorites</button></div>
     <div id="rows"></div><div class="key" aria-label="Color key">${(metric() ? ["0","<2.5","2.5–8","8–15","15–30","30+"] : ["0","<1","1–3","3–6","6–12","12+"]).map((t,i) => `<span class="s${i}">${t}</span>`).join("")}</div></section>`;
@@ -119,11 +120,12 @@ function drawDetail(r) {
   const bar = v => `<i style="height:${v < .1 ? 0 : Math.max(2, v/peak*100)}%"></i>`, fav = S.favs.includes(r.id);
   app.innerHTML = `<section class="band blue"><a class="back" href="#board">All resorts</a><div class="row"><h1>${esc(r.name)}, ${r.place}</h1><button class="star" id="star-${r.id}" style="color:#fff" data-fav="${r.id}" ${pressed(fav)}>${fav ? "★ Favorite" : "☆ Add favorite"}</button></div>
     <div class="row" style="margin-top:10px"><div class="seg" role="group" aria-label="Elevation">${["base","mid","summit"].map(k => `<button data-level="${k}" ${pressed(k === level)}>${{base:"Base",mid:"Mid",summit:"Summit"}[k]} ${elev(r[k])}</button>`).join("")}</div></div>
-    <div class="stats">${[["Last 24 hours","last24"],["Next 24 hours","next24"],["Days 1–5","first5"],["Days 6–10","next5"]].map(([t,k]) => `<div><b class="big">${snow(w[k])}</b><span>${t}</span></div>`).join("")}</div>
+    <div class="stats">${[["Last 24 hours","last24"],["Next 24 hours","next24"],["Days 1–5","first5"],["Days 6–10","next5"]].map(([t,k]) => `<div><b class="big">${range(w[k])}</b><span>${t}</span></div>`).join("")}</div>
     <p class="best">${best && best.fresh >= 2.54 ? `Best morning: ${full(best.date)}, with ${snow(best.fresh)} new by 9 am and gusts to ${wind(best.gust)} ${windUnit()}.` : "No morning in the forecast has more than a dusting of new snow."}</p></section>
     <section class="band"><h2>Snow by night and day</h2><div class="legend"><span><i style="background:var(--night)"></i>Night, 6 pm to 6 am</span><span><i style="background:var(--day)"></i>Day, 6 am to 6 pm</span><span>Faded bars are past days, as modeled. Today includes snow already fallen.</span></div>
-    <div class="bars" style="--n:${all.length}">${all.map(d => `<button id="d-${d.date}" data-pick="${d.date}" class="${d.date < w.today ? "past" : ""}" ${pressed(d === sel)} aria-label="${full(d.date)}: ${snow(d.night)} night, ${snow(d.day)} day" data-tip="${full(d.date)}\nNight ${snow(d.night)}, day ${snow(d.day)}\n${temp(d.lo)} to ${temp(d.hi)}"><b>${step(d.snow) ? amount(d.snow) : ""}</b><span class="pair">${bar(d.night)}${bar(d.day)}</span>${d.date === w.today ? "<strong>Now</strong>" : innerWidth < 760 ? dow(d.date)[0] : dow(d.date)}<br>${num(d.date)}</button>`).join("")}</div></section>
-    <section class="band" style="padding-top:0"><h2>${full(sel.date)}</h2><div class="scroll"><table><thead><tr><th>From</th><th>Sky</th><th>Snow</th><th>Temp</th><th>Wind, gust (${windUnit()})</th><th>Freezing level</th></tr></thead><tbody>${blocks.map(b => { const m = b[1] || b[0]; return `<tr><td>${hr(b[0])}</td><td>${sky(b)}</td><td><b>${snow(b.reduce((s,x) => s+x.snow, 0))}</b></td><td>${temp(m.t)}</td><td>${m.dir == null ? "" : ["N","NE","E","SE","S","SW","W","NW"][Math.round(m.dir/45)%8]} ${wind(m.wind)}, ${wind(Math.max(...b.map(x => x.gust || 0)))}</td><td>${high(m.frz)}</td></tr>`; }).join("")}</tbody></table></div></section>`;
+    <div class="bars" style="--n:${all.length}">${all.map(d => `<button id="d-${d.date}" data-pick="${d.date}" class="${d.date < w.today ? "past" : ""}" ${pressed(d === sel)} aria-label="${full(d.date)}: ${snow(d.night)} night, ${snow(d.day)} day" data-tip="${full(d.date)}\nNight ${snow(d.night)}, day ${snow(d.day)}\nModels say ${range(d)}\n${temp(d.lo_t)} to ${temp(d.hi_t)}"><b>${step(d.snow) ? amount(d.snow) : ""}</b><span class="pair">${bar(d.night)}${bar(d.day)}</span>${d.date === w.today ? "<strong>Now</strong>" : innerWidth < 760 ? dow(d.date)[0] : dow(d.date)}<br>${num(d.date)}</button>`).join("")}</div></section>
+    <section class="band" style="padding-top:0"><h2>${full(sel.date)}: ${range(sel)}</h2><div class="scroll"><table><thead><tr><th>From</th><th>Sky</th><th>Snow</th><th>Temp</th><th>Wind, gust (${windUnit()})</th><th>Freezing level</th></tr></thead><tbody>${blocks.map(b => { const m = b[1] || b[0]; return `<tr><td>${hr(b[0])}</td><td>${sky(b)}</td><td><b>${snow(b.reduce((s,x) => s+x.snow, 0))}</b></td><td>${temp(m.t)}</td><td>${m.dir == null ? "" : ["N","NE","E","SE","S","SW","W","NW"][Math.round(m.dir/45)%8]} ${wind(m.wind)}, ${wind(Math.max(...b.map(x => x.gust || 0)))}</td><td>${high(m.frz)}</td></tr>`; }).join("")}</tbody></table></div></section>
+    <section class="band" style="padding-top:0"><h2>What each model says for days 1–5</h2>${MODELS.map(([,name],m) => { const v = w.first5.by[m]; return `<div class="model"><span>${name}</span><span class="track"><i style="width:${v == null ? 0 : v/Math.max(w.first5.hi, 2.54)*100}%"></i></span><b>${v == null ? "No data" : snow(v)}</b></div>`; }).join("")}<p>The closer they agree, the more you can trust the total.</p></section>`;
 }
 
 let turn = 0;
