@@ -15,10 +15,11 @@ async function getWeather(points) {
 }
 
 // Snow in cm from an hour's precipitation (mm) and temperature (C). Colder snow is fluffier.
+// Ratios are set for snow as measured on a stake, after settling and wind, not for loose flakes.
 function snowCm(mm, t) {
   const share = Math.min(1, Math.max(0, (1.7-t)/2.2));
-  const curve = [[-30,11],[-18,15],[-12,17],[-5,13],[-1,9],[2,7]];
-  let ratio = t <= -30 ? 11 : 7;
+  const curve = [[-30,8],[-18,11],[-12,12],[-5,9],[-1,7],[2,5]];
+  let ratio = t <= -30 ? 8 : 5;
   for (let i = 1; i < curve.length; i++) {
     const [a,x] = curve[i-1], [b,y] = curve[i];
     if (t > a && t <= b) ratio = x + (y-x)*(t-a)/(b-a);
