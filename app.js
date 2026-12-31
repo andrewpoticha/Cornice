@@ -1,0 +1,171 @@
+{
+const $ = s => document.querySelector(s), app = $("#app"), KEY = "cornice.v1";
+const S = {unit:"in", favs:[], alertCm:15.24, region:"", sort:"first5", q:"", onlyFavs:false};
+try { Object.assign(S, JSON.parse(localStorage.getItem(KEY)) || {}); } catch {}
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch {} };
+const esc = s => String(s).replace(/[&<>"']/g, c => "&#"+c.charCodeAt(0)+";");
+const metric = () => S.unit === "cm";
+const amount = cm => { const v = metric() ? cm : cm/2.54; return v < 0.1 ? "0" : v < 0.95 ? "<1" : String(Math.round(v)); };
+const snow = cm => amount(cm) + (metric() ? " cm" : "″");
+const temp = c => Math.round(metric() ? c : c*1.8+32) + "°";
+const wind = k => k == null ? "–" : Math.round(metric() ? k : k/1.609);
+const windUnit = () => metric() ? "km/h" : "mph";
+const high = m => m == null ? "–" : metric() ? (Math.round(m/50)*50).toLocaleString()+" m" : (Math.round(m*3.281/100)*100).toLocaleString()+" ft";
+const elev = ft => metric() ? Math.round(ft*0.3048).toLocaleString()+" m" : ft.toLocaleString()+" ft";
+const date = (d, o) => new Date(d+"T00:00Z").toLocaleDateString("en-US", {timeZone:"UTC", ...o});
+const dow = d => date(d, {weekday:"short"}), num = d => date(d, {day:"numeric"}), full = d => date(d, {weekday:"long", month:"short", day:"numeric"});
+const step = cm => { const v = cm/2.54; return v < 0.1 ? 0 : v < 1 ? 1 : v < 3 ? 2 : v < 6 ? 3 : v < 12 ? 4 : 5; };
+// Compare rounded values, so a cell that reads 6 counts when the threshold reads 6
+const whole = cm => Math.round(metric() ? cm : cm/2.54), pow = cm => whole(cm) >= whole(S.alertCm);
+const pressed = b => `aria-pressed="${!!b}"`;
+
+let board = null, boardAt = 0, mapDay = "", detail = {}, level = "mid", picked = "", failed = "";
+const STALE = 30*60e3;
+
+async function loadBoard() {
+  if (board && Date.now()-boardAt < STALE) return;
+  const raw = await getWeather(RESORTS.map(r => ({lat:r.lat, lon:r.lon, ft:r.mid})));
+  board = RESORTS.map((r,i) => ({...r, w:summarize(raw[i])})); boardAt = Date.now();
+}
+async function loadDetail(r) {
+  if (detail.id === r.id && Date.now()-detail.at < STALE) return;
+  const raw = await getWeather(["base","mid","summit"].map(k => ({lat:r.lat, lon:r.lon, ft:r[k]})));
+  detail = {id:r.id, at:Date.now(), base:summarize(raw[0]), mid:summarize(raw[1]), summit:summarize(raw[2])};
+}
+
+const dates = () => { const first = board.map(r => r.w.today).sort()[0]; return Array.from({length:10}, (_,i) => new Date(Date.parse(first)+i*864e5).toISOString().slice(0,10)); };
+const on = (r, d) => r.w.ahead.find(x => x.date === d);
+const shown = r => mapDay ? on(r, mapDay)?.snow || 0 : r.w.first5;
+
+function drawMap() {
+  const svg = $("#map"); if (!svg) return;
+  const W = svg.clientWidth, H = svg.clientHeight, list = board.filter(r => !S.region || r.region === S.region);
+  const pts = list.map(r => project(r.lon, r.lat)), xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  const k = Math.min((W-Math.min(150,W*.3))/Math.max(x1-x0,30), (H-90)/Math.max(y1-y0,30)), tx = W/2-k*(x0+x1)/2, ty = H/2-k*(y0+y1)/2;
+  const dots = list.map((r,i) => ({r, x:pts[i][0]*k+tx, y:pts[i][1]*k+ty, v:shown(r)})).sort((a,b) => b.v-a.v);
+  dots.forEach(d => d.rad = Math.min(24, 4+2.6*Math.sqrt(d.v/2.54)));
+  const taken = [], labels = [];
+  for (const d of dots) {
+    const text = d.r.name+" "+snow(d.v), w = text.length*7.4;
+    for (const side of [1,-1]) {
+      const box = [side > 0 ? d.x+d.rad+4 : d.x-d.rad-4-w, d.y-10, w, 20];
+      if (box[0] < 2 || box[0]+w > W-2) continue;
+      if (taken.some(t => box[0] < t[0]+t[2] && t[0] < box[0]+w && box[1] < t[1]+20 && t[1] < box[1]+20)) continue;
+      if (dots.some(o => o !== d && o.rad > 6 && o.x+o.rad > box[0] && o.x-o.rad < box[0]+w && o.y+o.rad > box[1] && o.y-o.rad < box[1]+20)) continue;
+      taken.push(box); labels.push(`<text x="${box[0]}" y="${d.y+5}">${esc(text)}</text>`); break;
+    }
+  }
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.innerHTML = `<g transform="translate(${tx} ${ty}) scale(${k})">${MAP.land.map(d => `<path class="land" d="${d}"/>`).join("")}<path class="border" d="${MAP.borders}"/></g>`
+    + dots.map(d => `<a class="dot ${mapDay && pow(d.v) ? "pow" : ""}" href="#${d.r.id}" aria-label="${esc(d.r.name)}, ${snow(d.v)}" data-tip="${esc(d.r.name)}\n${snow(d.v)} ${mapDay ? full(mapDay) : "over five days"}"><circle cx="${d.x}" cy="${d.y}" r="${d.rad}"/><circle cx="${d.x}" cy="${d.y}" r="${Math.max(12,d.rad)}" style="fill:transparent;stroke:none"/></a>`).join("") + labels.join("");
+}
+
+function drawRows() {
+  const ds = dates(), q = S.q.trim().toLowerCase();
+  const list = board.filter(r => (!S.region || r.region === S.region) && (!S.onlyFavs || S.favs.includes(r.id)) && (!q || (r.name+" "+r.place).toLowerCase().includes(q)));
+  list.sort((a,b) => S.sort === "name" ? a.name.localeCompare(b.name) : b.w[S.sort]-a.w[S.sort]);
+  const col = {first5:"Days 1–5", next5:"Days 6–10", next24:"Next 24 h", last24:"Last 24 h", name:"Days 1–5"}[S.sort], key = S.sort === "name" ? "first5" : S.sort;
+  $("#rows").innerHTML = list.length ? `<div class="grid head"><span class="x"></span><span class="x"></span>${ds.map(d => `<span><b>${dow(d)}</b>${num(d)}</span>`).join("")}<span class="x">${col}</span></div>`
+    + list.map(r => `<div class="grid r"><button class="star" id="star-${r.id}" data-fav="${r.id}" ${pressed(S.favs.includes(r.id))} aria-label="Favorite ${esc(r.name)}">${S.favs.includes(r.id) ? "★" : "☆"}</button><a class="nm" href="#${r.id}">${esc(r.name)}<small>${r.place}, ${elev(r.mid)}</small></a>`
+      + ds.map(d => { const x = on(r,d); return x ? `<span class="c s${step(x.snow)} ${pow(x.snow) ? "pow" : ""}" data-tip="${esc(r.name)}, ${full(d)}\n${snow(x.snow)} (${snow(x.night)} night, ${snow(x.day)} day)\n${temp(x.lo)} to ${temp(x.hi)}, gusts ${wind(x.gust)} ${windUnit()}">${amount(x.snow)}</span>` : `<span class="c s0">–</span>`; }).join("")
+      + `<span class="tot" aria-label="${col} ${snow(r.w[key])}">${snow(r.w[key])}</span></div>`).join("")
+    : `<p class="empty">${S.onlyFavs && !S.favs.length ? "No favorites yet. Tap the star beside a resort to add it." : "No resorts match. Clear the search or pick another region."}</p>`;
+}
+
+function drawAlerts() {
+  const favs = S.favs.length ? board.filter(r => S.favs.includes(r.id)) : board;
+  const hits = favs.flatMap(r => r.w.ahead.filter(d => pow(d.snow)).map(d => ({r,d}))).sort((a,b) => a.d.date.localeCompare(b.d.date) || b.d.snow-a.d.snow);
+  $("#alerts").innerHTML = `<span class="step">Powder day means <button id="less" data-alert="-1" aria-label="Lower the powder threshold">−</button><output>${snow(S.alertCm)}</output><button id="more" data-alert="1" aria-label="Raise the powder threshold">+</button></span>`
+    + (hits.length ? hits.slice(0,5).map(({r,d}) => `<a href="#${r.id}">${esc(r.name)}, ${dow(d.date)} ${num(d.date)}: ${snow(d.snow)}</a>`).join("") + (hits.length > 5 ? `<span>and ${hits.length-5} more</span>` : "") : `<span>None in the next ten days ${S.favs.length ? "at your favorites" : "at any resort"}.</span>`);
+}
+
+function drawBoard() {
+  const top = [...board].sort((a,b) => b.w.first5-a.w.first5)[0], ds = dates(), regions = [...new Set(RESORTS.map(r => r.region))];
+  if (mapDay && !ds.includes(mapDay)) mapDay = "";
+  const opt = (v,t,s) => `<option value="${esc(v)}" ${v === s ? "selected" : ""}>${esc(t)}</option>`;
+  app.innerHTML = `<section class="band blue hero"><h1>${top.w.first5 < 2.54 ? "A dry five days across the map" : `${esc(top.name)} leads the next five days with ${snow(top.w.first5)}`}</h1>
+    <div class="row"><div class="seg days" role="group" aria-label="Map period"><button data-day="" ${pressed(!mapDay)}>5 days</button>${ds.map(d => `<button data-day="${d}" ${pressed(d === mapDay)}>${dow(d)} ${num(d)}</button>`).join("")}</div></div>
+    <svg id="map" class="map" role="group" aria-label="Map of forecast snowfall by resort"></svg></section>
+    <section class="band alerts" id="alerts" aria-label="Powder alerts"></section>
+    <section class="band"><h2>Ten-day snowfall</h2><p>Mid-mountain, in ${metric() ? "centimeters" : "inches"}. Each day counts snow from 6 pm the evening before to 6 pm. Today counts only what is still to come.</p>
+    <div class="tools"><label>Find a resort<input id="q" type="search" value="${esc(S.q)}" autocomplete="off"></label><label>Region<select id="region">${opt("","All regions",S.region)}${regions.map(r => opt(r,r,S.region)).join("")}</select></label>
+    <label>Sort by<select id="sort">${[["first5","Snow, days 1–5"],["next5","Snow, days 6–10"],["next24","Snow, next 24 hours"],["last24","Snow, last 24 hours"],["name","Name"]].map(o => opt(...o,S.sort)).join("")}</select></label><button id="only" ${pressed(S.onlyFavs)}>★ Favorites</button></div>
+    <div id="rows"></div><div class="key" aria-label="Color key">${(metric() ? ["0","<2.5","2.5–8","8–15","15–30","30+"] : ["0","<1","1–3","3–6","6–12","12+"]).map((t,i) => `<span class="s${i}">${t}</span>`).join("")}</div></section>`;
+  drawAlerts(); drawRows(); drawMap(); sizer.disconnect(); sizer.observe($("#map"));
+}
+
+const sizer = new ResizeObserver(() => drawMap());
+
+// Best morning: new snow in the 24 hours to 9 am, marked down for strong wind that morning.
+function bestMorning(w) {
+  const now = w.days.flatMap(d => d.hours), all = [...w.past, ...w.days].flatMap(d => d.hours);
+  return w.days.slice(1).map(d => {
+    const nine = Date.parse(d.date+"T09:00Z"), fresh = all.filter(x => x.start >= nine-864e5 && x.start < nine).reduce((s,x) => s+x.snow, 0);
+    const gust = Math.max(0, ...now.filter(x => x.start >= nine && x.start < nine+4*HOUR).map(x => x.gust || 0));
+    return {date:d.date, fresh, gust, score:fresh*(gust > 90 ? .5 : gust > 65 ? .75 : 1)};
+  }).sort((a,b) => b.score-a.score)[0];
+}
+
+const sky = a => { const mm = a.reduce((s,x) => s+x.mm, 0), cm = a.reduce((s,x) => s+x.snow, 0), t = a.reduce((s,x) => s+x.t, 0)/a.length, c = a.reduce((s,x) => s+(x.cloud || 0), 0)/a.length;
+  return mm > 0.2 ? (t > 1.7 ? "Rain" : t > 0.2 ? "Mixed" : cm > 5 ? "Heavy snow" : "Snow") : c > 75 ? "Cloudy" : c > 35 ? "Part cloud" : "Clear"; };
+
+function drawDetail(r) {
+  const w = detail[level], all = [...w.past, ...w.days];
+  if (!all.some(d => d.date === picked)) picked = w.today;
+  const peak = Math.max(5, ...all.flatMap(d => [d.night, d.day])), best = bestMorning(w), sel = all.find(d => d.date === picked) || all[0], blocks = [];
+  for (let i = 0; i < sel.hours.length; i += 3) blocks.push(sel.hours.slice(i,i+3));
+  const hr = x => new Date(x.start).toLocaleTimeString("en-US", {timeZone:"UTC", hour:"numeric"});
+  const bar = v => `<i style="height:${v < .1 ? 0 : Math.max(2, v/peak*100)}%"></i>`, fav = S.favs.includes(r.id);
+  app.innerHTML = `<section class="band blue"><a class="back" href="#board">All resorts</a><div class="row"><h1>${esc(r.name)}, ${r.place}</h1><button class="star" id="star-${r.id}" style="color:#fff" data-fav="${r.id}" ${pressed(fav)}>${fav ? "★ Favorite" : "☆ Add favorite"}</button></div>
+    <div class="row" style="margin-top:10px"><div class="seg" role="group" aria-label="Elevation">${["base","mid","summit"].map(k => `<button data-level="${k}" ${pressed(k === level)}>${{base:"Base",mid:"Mid",summit:"Summit"}[k]} ${elev(r[k])}</button>`).join("")}</div></div>
+    <div class="stats">${[["Last 24 hours","last24"],["Next 24 hours","next24"],["Days 1–5","first5"],["Days 6–10","next5"]].map(([t,k]) => `<div><b class="big">${snow(w[k])}</b><span>${t}</span></div>`).join("")}</div>
+    <p class="best">${best && best.fresh >= 2.54 ? `Best morning: ${full(best.date)}, with ${snow(best.fresh)} new by 9 am and gusts to ${wind(best.gust)} ${windUnit()}.` : "No morning in the forecast has more than a dusting of new snow."}</p></section>
+    <section class="band"><h2>Snow by night and day</h2><div class="legend"><span><i style="background:var(--night)"></i>Night, 6 pm to 6 am</span><span><i style="background:var(--day)"></i>Day, 6 am to 6 pm</span><span>Faded bars are past days, as modeled. Today includes snow already fallen.</span></div>
+    <div class="bars" style="--n:${all.length}">${all.map(d => `<button id="d-${d.date}" data-pick="${d.date}" class="${d.date < w.today ? "past" : ""}" ${pressed(d === sel)} aria-label="${full(d.date)}: ${snow(d.night)} night, ${snow(d.day)} day" data-tip="${full(d.date)}\nNight ${snow(d.night)}, day ${snow(d.day)}\n${temp(d.lo)} to ${temp(d.hi)}"><b>${step(d.snow) ? amount(d.snow) : ""}</b><span class="pair">${bar(d.night)}${bar(d.day)}</span>${d.date === w.today ? "<strong>Now</strong>" : innerWidth < 760 ? dow(d.date)[0] : dow(d.date)}<br>${num(d.date)}</button>`).join("")}</div></section>
+    <section class="band" style="padding-top:0"><h2>${full(sel.date)}</h2><div class="scroll"><table><thead><tr><th>From</th><th>Sky</th><th>Snow</th><th>Temp</th><th>Wind, gust (${windUnit()})</th><th>Freezing level</th></tr></thead><tbody>${blocks.map(b => { const m = b[1] || b[0]; return `<tr><td>${hr(b[0])}</td><td>${sky(b)}</td><td><b>${snow(b.reduce((s,x) => s+x.snow, 0))}</b></td><td>${temp(m.t)}</td><td>${m.dir == null ? "" : ["N","NE","E","SE","S","SW","W","NW"][Math.round(m.dir/45)%8]} ${wind(m.wind)}, ${wind(Math.max(...b.map(x => x.gust || 0)))}</td><td>${high(m.frz)}</td></tr>`; }).join("")}</tbody></table></div></section>`;
+}
+
+let turn = 0;
+async function show() {
+  const mine = ++turn, r = RESORTS.find(x => x.id === location.hash.slice(1)); failed = "";
+  document.querySelectorAll("[data-unit]").forEach(b => b.setAttribute("aria-pressed", b.dataset.unit === S.unit));
+  $("#notice").hidden = DATA_MODE !== "sample"; $("#notice").textContent = "Sample weather, invented for this demo. Don't plan a trip with it.";
+  try {
+    if (r ? detail.id !== r.id : !board) app.innerHTML = `<section class="band blue"><h1>Loading ${r ? esc(r.name) : "forecasts"}…</h1></section>`;
+    await (r ? loadDetail(r) : loadBoard());
+    if (mine === turn) r ? drawDetail(r) : drawBoard();
+  } catch (e) {
+    console.error(e);
+    if (mine === turn) app.innerHTML = `<section class="band blue"><h1>The forecast didn't load</h1><p style="margin:14px 0">${esc(e instanceof TypeError ? "The weather service could not be reached. Check your connection, then try again." : e.message)}</p><div class="seg"><button data-retry aria-pressed="true">Try again</button></div></section>`;
+  }
+}
+// Redraw in place, keeping keyboard focus on the control that was used
+function redraw(sel) { show().then(() => sel && $(sel)?.focus({preventScroll:true})); }
+
+document.addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b) return; const d = b.dataset;
+  if (d.unit) { S.unit = d.unit; save(); redraw("#"+b.id); }
+  else if (d.fav) { S.favs = S.favs.includes(d.fav) ? S.favs.filter(x => x !== d.fav) : [...S.favs, d.fav]; save(); if ($("#rows")) { drawRows(); drawAlerts(); $("#"+b.id)?.focus({preventScroll:true}); } else redraw("#"+b.id); }
+  else if (d.alert) { const u = metric() ? 5 : 2.54, n = Math.round(S.alertCm/u)+(+d.alert); S.alertCm = Math.min(76.2, Math.max(u, n*u)); save(); drawAlerts(); drawRows(); drawMap(); $("#"+b.id).focus(); }
+  else if ("day" in d) { mapDay = d.day; document.querySelectorAll("[data-day]").forEach(x => x.setAttribute("aria-pressed", x === b)); drawMap(); }
+  else if (d.level) { level = d.level; redraw(`[data-level=${level}]`); }
+  else if (d.pick) { picked = d.pick; redraw("#"+b.id); }
+  else if (b.id === "only") { S.onlyFavs = !S.onlyFavs; save(); b.setAttribute("aria-pressed", S.onlyFavs); drawRows(); }
+  else if ("retry" in d) show();
+});
+document.addEventListener("input", e => {
+  const id = e.target.id; if (!["q","region","sort"].includes(id)) return;
+  S[id] = e.target.value; save(); drawRows(); if (id === "region") drawMap();
+});
+
+const tip = document.body.appendChild(Object.assign(document.createElement("div"), {id:"tip", hidden:true}));
+function hint(e) {
+  const t = e.target.closest?.("[data-tip]"); tip.hidden = !t; if (!t) return;
+  tip.textContent = t.dataset.tip; const b = t.getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight;
+  tip.style.left = Math.max(8, Math.min(innerWidth-w-8, b.left+b.width/2-w/2))+"px"; tip.style.top = (b.top-h-6 > 4 ? b.top-h-6 : b.bottom+6)+"px";
+}
+document.addEventListener("pointerover", hint); document.addEventListener("focusin", hint); document.addEventListener("scroll", () => tip.hidden = true, true);
+addEventListener("hashchange", () => { picked = ""; tip.hidden = true; scrollTo(0,0); show(); });
+show();
+}
