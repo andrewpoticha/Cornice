@@ -1,4 +1,4 @@
-const assert = require("assert"), {MODELS, snowCm, summarize, summarizeHours, readNws} = require("./weather.js");
+const assert = require("assert"), {MODELS, snowCm, summarize, summarizeHours, readNws, morningTotals} = require("./weather.js");
 assert.equal(snowCm(10, 5), 0);
 assert(Math.abs(snowCm(10,-12)-12) < 1e-9); assert(Math.abs(snowCm(10,-5)-9) < 1e-9);
 // The four models give 5, 10, 15 and 10 mm at -12 C between 7 and 8 pm local on Jan 5: night snow on ski day Jan 6
@@ -19,6 +19,9 @@ assert.equal(r(w.days[0].snow), 12); assert.equal(w.ahead[0].snow, 0);
 // National Weather Service: 60 mm of snow over 6 hours, half of it before 6 pm Pacific on Jan 5
 const span = v => ({values:[{validTime:"2027-01-05T23:00:00+00:00/PT6H", value:v}, {validTime:"2027-01-06T05:00:00+00:00/P1DT12H", value:0}]});
 const g = readNws({snowfallAmount:span(60), temperature:span(-5)}, "America/Los_Angeles", now), o = summarizeHours(g.hours, g.offset, now);
+const m = morningTotals(g.hours); assert.deepEqual(Object.keys(m), ["2027-01-07"]); assert.equal(m["2027-01-07"], 0);  // only full 24-hour windows
+const {scoreNws} = require("./check.js"), sc = scoreNws({a:{"2027-01-01":{"2027-01-02":5,"2027-01-04":9}}}, {a:{"2027-01-04":6}});
+assert.deepEqual(sc, [{id:"a", date:"2027-01-04", est:9, lead:3, reported:6}]);
 assert.equal(g.offset, -8*3600); assert.equal(g.hours.length, 42);
 assert(Math.abs(o.days[0].snow-3) < 1e-9); assert(Math.abs(o.days[1].snow-3) < 1e-9); assert.equal(o.last24.n, 0); assert.equal(o.next5.n, 0); assert(w.last24.n >= 22 && w.next5.n === 120);
 console.log("ok");

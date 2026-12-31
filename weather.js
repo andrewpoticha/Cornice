@@ -90,6 +90,13 @@ function readNws(g, zone, nowMs = Date.now()) {
   return {hours, offset};
 }
 
+// Snow in cm over the 24 hours to 6 am, the way resorts report it, for each date with all 24 hours present
+function morningTotals(hours) {
+  const out = {};
+  for (const x of hours) { const d = new Date(x.start+18*HOUR).toISOString().slice(0,10); (out[d] ||= [0,0])[0] += x.snow; out[d][1]++; }
+  return Object.fromEntries(Object.entries(out).filter(([,v]) => v[1] === 24).map(([d,v]) => [d,v[0]]));
+}
+
 // Total snow over some hours: the average, each model's own total, and the lowest and highest.
 // A model that stops partway through the period (they run for different lengths) gets no total.
 function tally(hours) {
@@ -144,4 +151,4 @@ function sampleResponse({lat, lon, ft}, past, ahead) {
   }
   return {utc_offset_seconds: off, hourly};
 }
-if (typeof module !== "undefined") module.exports = {MODELS, snowCm, summarize, summarizeHours, readHours, readNws, tally};
+if (typeof module !== "undefined") module.exports = {MODELS, snowCm, summarize, summarizeHours, readHours, readNws, morningTotals, tally};
