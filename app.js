@@ -59,18 +59,17 @@ const on = (r, d) => r.w.ahead.find(x => x.date === d);
 const shown = r => mapDay ? on(r, mapDay)?.snow || 0 : r.w.first5.snow;
 
 // Map zoom: view.z is the scale over the fitted map, view.x and view.y its offset in pixels
-const view = {z:1, x:0, y:0, max:1, dots:[]};
+const view = {z:1, x:0, y:0, max:1, groups:[]};
 function zoomAt(f, cx, cy) {
   const z = Math.min(view.max, Math.max(1, view.z*f)), r = z/view.z;
   view.x = cx-(cx-view.x)*r; view.y = cy-(cy-view.y)*r; view.z = z; drawMap();
 }
-// A tap on overlapping resorts zooms until they come apart. Returns false when they already are.
-function openCluster(x, y) {
-  const near = view.dots.filter(d => Math.hypot(d.x-x, d.y-y) < Math.max(22, d.rad)); if (near.length < 2 || view.z >= view.max*.99) return false;
-  const xs = near.map(d => d.x), ys = near.map(d => d.y), svg = $("#map"), W = svg.clientWidth, H = svg.clientHeight;
-  const f = Math.min(view.max/view.z, Math.max(2, Math.min(W*.5/Math.max(1, Math.max(...xs)-Math.min(...xs)), H*.6/Math.max(1, Math.max(...ys)-Math.min(...ys)))));
-  const cx = (Math.max(...xs)+Math.min(...xs))/2, cy = (Math.max(...ys)+Math.min(...ys))/2;
-  view.x += W/2-cx; view.y += H/2-cy; view.x = W/2-(W/2-view.x)*f; view.y = H/2-(H/2-view.y)*f; view.z *= f; drawMap(); return true;
+// Zoom until the resorts in a bubble come apart
+function openCluster(g) {
+  const xs = g.members.map(d => d.x), ys = g.members.map(d => d.y), svg = $("#map"), W = svg.clientWidth, H = svg.clientHeight-60;  // clear of the buttons
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  const f = Math.min(view.max/view.z, Math.max(2, Math.min(W*.5/Math.max(1, x1-x0), H*.5/Math.max(1, y1-y0))));
+  view.x = W/2-((x0+x1)/2-view.x)*f; view.y = H/2-((y0+y1)/2-view.y)*f; view.z *= f; drawMap();
 }
 function mapGestures(svg) {
   const down = new Map(); let moved = 0;
@@ -90,8 +89,11 @@ function mapGestures(svg) {
   svg.addEventListener("wheel", e => { if (e.ctrlKey) { e.preventDefault(); zoomAt(Math.exp(-e.deltaY/100), ...spot(e)); } }, {passive:false});
   svg.addEventListener("dblclick", e => { if (!e.target.closest(".dot")) zoomAt(2.2, ...spot(e)); });
   svg.addEventListener("dragstart", e => e.preventDefault());
-  // e.detail is 0 for the keyboard, which always opens the resort it is on
-  svg.addEventListener("click", e => { if (moved > 8 || (e.detail && e.target.closest(".dot") && openCluster(...spot(e)))) { e.preventDefault(); tip.hidden = true; } });
+  svg.addEventListener("click", e => {
+    const dot = e.target.closest(".dot"), g = dot && view.groups[dot.dataset.g];
+    if (moved > 8) e.preventDefault();
+    else if (g?.members.length > 1 && view.z < view.max*.99) { e.preventDefault(); tip.hidden = true; openCluster(g); }
+  });
 }
 let gone = new AbortController();
 
@@ -100,29 +102,30 @@ function drawMap() {
   const W = svg.clientWidth, H = svg.clientHeight, list = board.filter(r => !S.region || r.region === S.region);
   const pts = list.map(r => project(r.lon, r.lat)), xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
   const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
-  const k0 = Math.min((W-Math.min(150,W*.3))/Math.max(x1-x0,30), (H-90)/Math.max(y1-y0,30));
-  view.max = Math.max(1, 130/k0); view.z = Math.min(view.max, Math.max(1, view.z));
+  const k0 = Math.min((W-50)/Math.max(x1-x0,30), (H-70)/Math.max(y1-y0,30));
+  view.max = Math.max(1, 170/k0); view.z = Math.min(view.max, Math.max(1, view.z));
   view.x = Math.min(0, Math.max(W*(1-view.z), view.x)); view.y = Math.min(0, Math.max(H*(1-view.z), view.y));
   const k = k0*view.z, tx = (W/2-k0*(x0+x1)/2)*view.z+view.x, ty = (H/2-k0*(y0+y1)/2)*view.z+view.y;
-  const dots = list.map((r,i) => ({r, x:pts[i][0]*k+tx, y:pts[i][1]*k+ty, v:shown(r)})).sort((a,b) => b.v-a.v);
-  view.dots = dots;
-  dots.forEach(d => d.rad = Math.min(24, 4+2.6*Math.sqrt(d.v/2.54)));
-  const taken = [], labels = [];
-  for (const d of dots) {
-    if (d.x < 0 || d.x > W || d.y < 0 || d.y > H) continue;
-    const text = d.r.name+" "+snow(d.v), w = text.length*7.4;
-    for (const box of [[d.x+d.rad+4, d.y-10, w], [d.x-d.rad-4-w, d.y-10, w], [d.x-w/2, d.y-d.rad-22, w], [d.x-w/2, d.y+d.rad+2, w]]) {
-      if (box[0] < 2 || box[0]+w > W-2 || (box[0]+w > W-190 && box[1]+20 > H-60)) continue;
-      if (taken.some(t => box[0] < t[0]+t[2] && t[0] < box[0]+w && box[1] < t[1]+20 && t[1] < box[1]+20)) continue;
-      if (dots.some(o => o !== d && o.x+o.rad > box[0] && o.x-o.rad < box[0]+w && o.y+o.rad > box[1] && o.y-o.rad < box[1]+20)) continue;
-      taken.push(box); labels.push(`<text x="${box[0]}" y="${box[1]+15}">${esc(text)}</text>`); break;
+  const R = 14, dots = list.map((r,i) => ({r, x:pts[i][0]*k+tx, y:pts[i][1]*k+ty, v:shown(r)})).sort((a,b) => b.v-a.v);
+  // Each bubble is the snowiest resort left plus every resort it would overlap
+  const groups = []; view.groups = groups;
+  for (const d of dots) { const g = groups.find(g => Math.hypot(g.x-d.x, g.y-d.y) < 2*R+2); if (g) g.members.push(d); else groups.push({...d, members:[d]}); }
+  const seen = groups.map((g,i) => ({...g, i})).filter(g => g.x > -R && g.x < W+R && g.y > -R && g.y < H+R), taken = [], labels = [];
+  for (const g of seen) {
+    const text = g.r.name.replace(/^(Mammoth|Copper|Crystal) Mountain$/, "$1") + (g.members.length > 1 ? " +"+(g.members.length-1) : ""), w = text.length*7.2+4, mid = Math.min(W-w-2, Math.max(2, g.x-w/2));
+    for (const [x,y] of [[g.x+R+4, g.y-10], [g.x-R-4-w, g.y-10], [mid, g.y-R-21], [mid, g.y+R+1]]) {
+      if (x < 2 || x+w > W-2 || y < 0 || y+20 > H || (x+w > W-190 && y+20 > H-60)) continue;
+      if (taken.some(t => x < t[0]+t[2] && t[0] < x+w && y < t[1]+20 && t[1] < y+20)) continue;
+      if (seen.some(o => o.i !== g.i && o.x+R > x && o.x-R < x+w && o.y+R > y && o.y-R < y+20)) continue;
+      taken.push([x,y,w]); labels.push(`<text x="${x.toFixed(1)}" y="${(y+15).toFixed(1)}">${esc(text)}</text>`); break;
     }
   }
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
   if (!$("#land")) svg.innerHTML = `<g id="land">${MAP.land.map(d => `<path class="land" d="${d}"/>`).join("")}<path class="border" d="${MAP.borders}"/></g><g id="dots"></g>`;
   $("#land").setAttribute("transform", `translate(${tx} ${ty}) scale(${k})`);
   svg.style.touchAction = view.z > 1.01 ? "none" : "pan-y"; $("#zin").disabled = view.z >= view.max*.99; $("#zout").disabled = $("#zall").disabled = view.z <= 1.01;
-  $("#dots").innerHTML = dots.map(d => `<a class="dot ${mapDay && pow(d.v) ? "pow" : ""}" href="#${d.r.id}" aria-label="${esc(d.r.name)}, ${snow(d.v)}" data-tip="${esc(d.r.name)}\n${snow(d.v)} ${mapDay ? full(mapDay) : "over five days"}"><circle cx="${d.x}" cy="${d.y}" r="${d.rad}"/><circle cx="${d.x}" cy="${d.y}" r="${Math.max(12,d.rad)}" style="fill:transparent;stroke:none"/></a>`).join("") + labels.join("");
+  $("#dots").innerHTML = seen.map(g => { const more = g.members.length-1, x = g.x.toFixed(1), y = g.y.toFixed(1), when = mapDay ? full(mapDay) : "over five days";
+    return `<a class="dot ${mapDay && pow(g.v) ? "pow" : ""} ${step(g.v) ? "" : "dry"}" href="#${g.r.id}" data-g="${g.i}" aria-label="${esc(g.r.name)}, ${snow(g.v)}${more ? `, and ${more} nearby. Zoom in` : ""}" data-tip="${esc(g.r.name)}\n${snow(g.v)} ${when}${more ? `\n${more} more nearby` : ""}"><circle cx="${x}" cy="${y}" r="22" class="hit"/><circle cx="${x}" cy="${y}" r="${R}"/><text x="${x}" y="${(g.y+5).toFixed(1)}">${amount(g.v)}</text></a>`; }).join("") + labels.join("");
 }
 
 function drawRows() {
