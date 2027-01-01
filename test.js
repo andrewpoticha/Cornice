@@ -22,6 +22,7 @@ const g = readNws({snowfallAmount:span(60), temperature:span(-5)}, "America/Los_
 const m = morningTotals(g.hours); assert.deepEqual(Object.keys(m), ["2027-01-07"]); assert.equal(m["2027-01-07"], 0);  // only full 24-hour windows
 const {scoreNws} = require("./check.js"), sc = scoreNws({a:{"2027-01-01":{"2027-01-02":5,"2027-01-04":9}}}, {a:{"2027-01-04":6}});
 assert.deepEqual(sc, [{id:"a", date:"2027-01-04", est:9, lead:3, reported:6}]);
+for (const sec of [0,29,31,59]) assert.equal(readNws({}, "America/Los_Angeles", now+sec*1000).offset, -8*3600);  // any second of the minute
 assert.equal(g.offset, -8*3600); assert.equal(g.hours.length, 42);
 assert(Math.abs(o.days[0].snow-3) < 1e-9); assert(Math.abs(o.days[1].snow-3) < 1e-9); assert.equal(o.last24.n, 0); assert.equal(o.next5.n, 0); assert(w.last24.n >= 22 && w.next5.n === 120);
 // The National Weather Service counts for two thirds and widens the range

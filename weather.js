@@ -95,7 +95,7 @@ async function getWarnings(p) {
 }
 function readNws(g, zone, nowMs = Date.now()) {
   const local = Object.fromEntries(new Intl.DateTimeFormat("en-US", {timeZone:zone, hourCycle:"h23", year:"numeric", month:"numeric", day:"numeric", hour:"numeric", minute:"numeric"}).formatToParts(nowMs).map(p => [p.type, +p.value]));
-  const offset = Math.round((Date.UTC(local.year, local.month-1, local.day, local.hour, local.minute)-nowMs)/60e3)*60;
+  const offset = Math.round((Date.UTC(local.year, local.month-1, local.day, local.hour, local.minute)-Math.floor(nowMs/60e3)*60e3)/60e3)*60;
   // Values cover spans such as 2026-12-31T12:00:00+00:00/PT6H. Amounts are spread evenly over their span.
   const spread = (key, amount) => { const out = new Map();
     for (const {validTime, value} of g[key]?.values || []) {
@@ -142,7 +142,7 @@ function summarizeHours(hours, offset, nowMs = Date.now()) {
   const span = (a,b) => tally(hours.filter(x => x.start >= now+a*HOUR && x.start < now+b*HOUR));
   // A period with hours missing counts as no data, not as a low total
   const whole = (t, least) => t.n >= least ? t : {...tally([]), n:0};
-  return {today, past: all.slice(Math.max(0,k-5), k), days, ahead, last24: whole(span(-24,0), 22), next24: span(0,24),
+  return {today, offset, past: all.slice(Math.max(0,k-5), k), days, ahead, last24: whole(span(-24,0), 22), next24: span(0,24),
     first5: tally(ahead.slice(0,5).flatMap(d => d.hours)), next5: whole(tally(ahead.slice(5).flatMap(d => d.hours)), 110)};
 }
 

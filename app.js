@@ -22,16 +22,31 @@ const step = cm => { const v = cm/2.54; return v < 0.1 ? 0 : v < 1 ? 1 : v < 3 ?
 const whole = cm => Math.round(metric() ? cm : cm/2.54), pow = cm => whole(cm) >= whole(S.alertCm);
 const pressed = b => `aria-pressed="${!!b}"`;
 
-let board = null, boardAt = 0, mapDay = "", detail = {}, level = "mid", picked = "", backup = false;
+// Keep the forecast made each day on this phone, so check.html can score it once the snow has fallen
+function keepForecast() {
+  if (DATA_MODE === "sample") return;
+  try {
+    const own = JSON.parse(localStorage.getItem("cornice.forecasts")) || {};
+    for (const r of board) {
+      const issued = new Date(Date.now()+r.w.offset*1000).toISOString().slice(0,10), mine = own[r.id] ||= {};
+      mine[issued] ||= Object.fromEntries(Object.entries(morningTotals(r.w.days.flatMap(d => d.hours))).filter(([d]) => d > issued).slice(0,7).map(([d,cm]) => [d, +(cm/2.54).toFixed(1)]));
+      for (const old of Object.keys(mine).sort().slice(0,-30)) delete mine[old];
+    }
+    localStorage.setItem("cornice.forecasts", JSON.stringify(own));
+  } catch (e) { console.warn("Forecast not kept", e); }
+}
+
+let board = null, boardAt = 0, mapDay = "", detail = {}, level = "mid", picked = "", backup = false, noNws = false;
 const STALE = 30*60e3;
 
 async function loadBoard() {
-  if (board && Date.now()-boardAt < STALE) return;
+  if (board && !noNws && Date.now()-boardAt < STALE) return;
   const nwsAsked = RESORTS.map(r => getNws(r.id).catch(() => null));
   try {
     const raw = await getWeather(RESORTS.map(r => ({lat:r.lat, lon:r.lon, ft:r.mid})));
     const late = new Promise(ok => setTimeout(ok, 8000, null)), nws = await Promise.all(nwsAsked.map(p => Promise.race([p, late])));
     board = RESORTS.map((r,i) => ({...r, w:summarizeHours(addNws(readHours(raw[i], null, r.climate), nws[i]), raw[i].utc_offset_seconds)})); backup = false;
+    noNws = DATA_MODE !== "sample" && nws.filter(Boolean).length < Object.keys(NWS_GRIDS).length*.9; if (!noNws) keepForecast();
   } catch (e) {
     // Open-Meteo is down or over its limit: fall back to the National Weather Service for US resorts
     const got = await Promise.all(RESORTS.map((r,i) => nwsAsked[i].then(n => n && {...r, mid:n.ft, w:summarizeHours(n.hours, n.offset)})));
@@ -140,11 +155,20 @@ function drawRows() {
     : `<p class="empty">${S.onlyFavs && !S.favs.length ? "No favorites yet. Tap the star beside a resort to add it." : "No resorts match. Clear the search or pick another region."}</p>`;
 }
 
+function drawFavs() {
+  const list = S.favs.map(id => board.find(r => r.id === id)).filter(Boolean);
+  $("#favs").innerHTML = list.length ? `<h2>Your favorites, next five days</h2>${list.map(r => `<a class="fav" href="#${r.id}"><span class="who">${esc(r.name)}</span><b>${whole1(r.w.first5)}</b><span class="next">${r.w.ahead.slice(0,5).map(d => `<span class="c s${step(d.snow)} ${pow(d.snow) ? "pow" : ""}"><small>${d.date === r.w.today ? "Today" : dow(d.date)}</small>${amount(d.snow)}</span>`).join("")}</span></a>`).join("")}`
+    : `<p>Tap the star beside a resort to keep it here.</p>`;
+}
+
+let powderOpen = false;
 function drawAlerts() {
   const favs = S.favs.length ? board.filter(r => S.favs.includes(r.id)) : board;
   const hits = favs.flatMap(r => r.w.ahead.filter(d => pow(d.snow)).map(d => ({r,d}))).sort((a,b) => a.d.date.localeCompare(b.d.date) || b.d.snow-a.d.snow);
-  $("#alerts").innerHTML = `<span class="step">Powder day means <button id="less" data-alert="-1" aria-label="Lower the powder threshold">−</button><output>${snow(S.alertCm)}</output><button id="more" data-alert="1" aria-label="Raise the powder threshold">+</button></span>`
-    + (hits.length ? hits.slice(0,5).map(({r,d}) => `<a href="#${r.id}">${esc(r.name)}, ${dow(d.date)} ${num(d.date)}: ${snow(d.snow)}</a>`).join("") + (hits.length > 5 ? `<span>and ${hits.length-5} more</span>` : "") : `<span>None in the next ten days ${S.favs.length ? "at your favorites" : "at any resort"}.</span>`);
+  const first = hits[0], where = S.favs.length ? "at your favorites" : "at all resorts";
+  $("#alerts").innerHTML = `<details ${powderOpen ? "open" : ""}><summary id="powder">${first ? `${hits.length} powder day${hits.length > 1 ? "s" : ""} ${where}, next ${dow(first.d.date)} ${num(first.d.date)}` : `No ${snow(S.alertCm)} days ${where}`}</summary><div class="inside"><span class="step">Powder day means <button id="less" data-alert="-1" aria-label="Lower the powder threshold">−</button><output>${snow(S.alertCm)}</output><button id="more" data-alert="1" aria-label="Raise the powder threshold">+</button></span>`
+    + (hits.length ? hits.slice(0,5).map(({r,d}) => `<a href="#${r.id}">${esc(r.name)}, ${dow(d.date)} ${num(d.date)}: ${snow(d.snow)}</a>`).join("") + (hits.length > 5 ? `<span>and ${hits.length-5} more</span>` : "") : "") + `</div></details>`;
+  $("#alerts details").ontoggle = e => powderOpen = e.target.open;
 }
 
 function drawBoard() {
@@ -152,16 +176,16 @@ function drawBoard() {
   if (S.region && !regions.includes(S.region)) S.region = "";
   if (mapDay && !ds.includes(mapDay)) mapDay = "";
   const opt = (v,t,s) => `<option value="${esc(v)}" ${v === s ? "selected" : ""}>${esc(t)}</option>`;
-  app.innerHTML = `<section class="band blue hero"><h1>${top.w.first5.snow < 2.54 ? "A dry five days across the map" : `${esc(top.name)} leads the next five days with ${snow(top.w.first5.snow)}`}</h1>
+  app.innerHTML = `<section class="band blue favs" id="favs" aria-label="Your favorites"></section><section class="band blue hero"><h1>${top.w.first5.snow < 2.54 ? "A dry five days across the map" : `${esc(top.name)} leads the next five days with ${snow(top.w.first5.snow)}`}</h1>
     <div class="row"><div class="seg days" role="group" aria-label="Map period"><button data-day="" ${pressed(!mapDay)}>5 days</button>${ds.map(d => `<button data-day="${d}" ${pressed(d === mapDay)}>${dow(d)} ${num(d)}</button>`).join("")}</div></div>
     <div class="mapbox"><svg id="map" class="map" role="group" aria-label="Map of forecast snowfall by resort"></svg><div class="zoom"><button id="zin" data-zoom="2.2" aria-label="Zoom in">+</button><button id="zout" data-zoom="0.4545" aria-label="Zoom out">−</button><button id="zall" data-zoom="0">Show all</button></div></div></section>
     <section class="band alerts" id="alerts" aria-label="Powder alerts"></section>
-    <section class="band"><h2>Ten-day snowfall</h2><p>${backup ? "In" : "Mid-mountain, in"} ${metric() ? "centimeters" : "inches"}. Each day counts snow from 6 pm the evening before to 6 pm. Today counts only what is still to come. ${backup ? "Forecasts are from the National Weather Service, at the elevation shown." : "Estimates lean low: US resorts follow the National Weather Service first, then four weather models. Small print shows the full range of forecasts."}</p>
+    <section class="band"><h2>Ten-day snowfall</h2><p>${backup ? "National Weather Service forecasts" : "Cautious mid-mountain estimates"}, in ${metric() ? "centimeters" : "inches"}.</p><details class="how"><summary>How these numbers work</summary><p>Each day counts snow from 6 pm the evening before to 6 pm. Today counts only what is still to come. ${backup ? "Forecasts are from the National Weather Service, at the elevation shown." : "Estimates lean low: US resorts follow the National Weather Service first, then four weather models. Small print shows the full range of forecasts."}</p></details>
     <div class="tools"><label>Find a resort<input id="q" type="search" value="${esc(S.q)}" autocomplete="off"></label><label>Region<select id="region">${opt("","All regions",S.region)}${regions.map(r => opt(r,r,S.region)).join("")}</select></label>
     <label>Sort by<select id="sort">${[["first5","Snow, days 1–5"],["next5","Snow, days 6–10"],["next24","Snow, next 24 hours"],["last24","Snow, last 24 hours"],["name","Name"]].map(o => opt(...o,S.sort)).join("")}</select></label><button id="only" ${pressed(S.onlyFavs)}>★ Favorites</button></div>
     <div id="rows"></div><div class="key" aria-label="Color key">${(metric() ? ["0","<2.5","2.5–8","8–15","15–30","30+"] : ["0","<1","1–3","3–6","6–12","12+"]).map((t,i) => `<span class="s${i}">${t}</span>`).join("")}</div></section>`;
   gone.abort(); gone = new AbortController(); mapGestures($("#map"));
-  drawAlerts(); drawRows(); drawMap(); sizer.disconnect(); sizer.observe($("#map"));
+  drawFavs(); drawAlerts(); drawRows(); drawMap(); sizer.disconnect(); sizer.observe($("#map"));
 }
 
 const sizer = new ResizeObserver(() => drawMap());
@@ -181,7 +205,7 @@ const sky = a => { const mm = a.reduce((s,x) => s+x.mm, 0), cm = a.reduce((s,x) 
 
 function drawDetail(r) {
   const w = detail[level], all = [...w.past, ...w.days];
-  if (!all.some(d => d.date === picked)) picked = w.today;
+  if (!all.some(d => d.date === picked)) picked = (w.ahead.find(d => d.snow >= 2.54) || w.ahead[0]).date;  // open on the next day with snow
   const peak = Math.max(5, ...all.flatMap(d => [d.night, d.day])), best = bestMorning(w), sel = all.find(d => d.date === picked) || all[0], blocks = [];
   for (let i = 0; i < sel.hours.length; i += 3) blocks.push(sel.hours.slice(i,i+3));
   const hr = x => new Date(x.start).toLocaleTimeString("en-US", {timeZone:"UTC", hour:"numeric"});
@@ -190,13 +214,13 @@ function drawDetail(r) {
   const lines = [...MODELS.map(([,name],m) => [name, w.first5.by[m]]), ...(five == null ? [] : [["National Weather Service", five]])];
   const official = d => { const o = !detail.backup && detail.nws?.ahead.find(x => x.date === d.date); return o ? `<p>National Weather Service: ${snow(o.snow)}${d.date === w.today ? " still to come" : ""} at ${elev(detail.ft)}.</p>` : ""; };
   const bar = v => `<i style="height:${v < .1 ? 0 : Math.max(2, v/peak*100)}%"></i>`, fav = S.favs.includes(r.id);
-  app.innerHTML = `<section class="band blue"><a class="back" href="#board">All resorts</a><div class="row"><h1>${esc(r.name)}, ${r.place}</h1><button class="star" id="star-${r.id}" style="color:#fff" data-fav="${r.id}" ${pressed(fav)}>${fav ? "★ Favorite" : "☆ Add favorite"}</button></div>
+  app.innerHTML = `<section class="band blue top"><a class="back" href="#board">All resorts</a><div class="row"><h1>${esc(r.name)}, ${r.place}</h1><button class="star" id="star-${r.id}" style="color:#fff" data-fav="${r.id}" ${pressed(fav)}>${fav ? "★ Favorite" : "☆ Add favorite"}</button></div>
     <div class="row" style="margin-top:10px"><div class="seg" role="group" aria-label="Elevation">${detail.backup ? `<span>Forecast for ${elev(detail.ft)}</span>` : ["base","mid","summit"].map(k => `<button data-level="${k}" ${pressed(k === level)}>${{base:"Base",mid:"Mid",summit:"Summit"}[k]} ${elev(r[k])}</button>`).join("")}</div></div>
-    <div class="stats">${[["Last 24 hours","last24"],["Next 24 hours","next24"],["Days 1–5","first5"],["Days 6–10","next5"]].map(([t,k]) => `<div><b class="big">${whole1(w[k])}</b><span>${t}${w[k].n && amount(w[k].lo) !== amount(w[k].hi) ? `<br>Range ${range(w[k])}` : ""}</span></div>`).join("")}</div>
+    <div class="stats">${[["Next five days","first5"],["Next 24 hours","next24"],["Days 6–10","next5"],["Last 24 hours","last24"]].map(([t,k]) => `<div><b class="big">${whole1(w[k])}</b><span>${t}${w[k].n && amount(w[k].lo) !== amount(w[k].hi) ? `<br>Range ${range(w[k])}` : ""}</span></div>`).join("")}</div>
     <p class="best">${best && best.fresh >= 2.54 ? `Best morning: ${full(best.date)}, with ${snow(best.fresh)} new by 9 am and gusts to ${wind(best.gust)} ${windUnit()}.` : "No morning in the forecast has more than a dusting of new snow."}</p></section>
     ${detail.warnings?.length ? `<section class="band alerts" aria-label="Official warnings">${detail.warnings.map(a => `<a href="https://forecast.weather.gov/MapClick.php?lat=${r.lat}&lon=${r.lon}">${esc(a.event)}${a.ends ? ` until ${esc(new Date(a.ends).toLocaleString("en-US", {timeZone:NWS_GRIDS[r.id][4], weekday:"short", month:"short", day:"numeric", hour:"numeric"}))}` : ""}</a>`).join("")}</section>` : ""}
     ${detail.warnings === null ? `<section class="band" style="padding-bottom:0"><p>Official warnings couldn't be loaded. Check <a href="https://www.weather.gov">weather.gov</a>.</p></section>` : ""}
-    <section class="band"><h2>Snow by night and day</h2><div class="legend"><span><i style="background:var(--night)"></i>Night, 6 pm to 6 am</span><span><i style="background:var(--day)"></i>Day, 6 am to 6 pm</span><span>Faded bars are past days, as modeled. Today includes snow already fallen.</span></div>
+    <section class="band"><h2>Snow by night and day</h2><div class="legend"><span><i style="background:var(--night)"></i>Night, 6 pm to 6 am</span><span><i style="background:var(--day)"></i>Day, 6 am to 6 pm</span><span>Faded: past days</span></div>
     <div class="bars" style="--n:${all.length}">${all.map(d => `<button id="d-${d.date}" data-pick="${d.date}" class="${d.date < w.today ? "past" : ""}" ${pressed(d === sel)} aria-label="${full(d.date)}: ${snow(d.night)} night, ${snow(d.day)} day" data-tip="${full(d.date)}\nNight ${snow(d.night)}, day ${snow(d.day)}\nRange ${range(d)}\n${temp(d.lo_t)} to ${temp(d.hi_t)}"><b>${step(d.snow) ? amount(d.snow) : ""}</b><span class="pair">${bar(d.night)}${bar(d.day)}</span>${d.date === w.today ? "<strong>Now</strong>" : innerWidth < 760 ? dow(d.date)[0] : dow(d.date)}<br>${num(d.date)}</button>`).join("")}</div></section>
     <section class="band" style="padding-top:0"><h2>${full(sel.date)}: ${snow(sel.snow)}</h2>${official(sel)}<div class="scroll"><table><thead><tr><th>From</th><th>Sky</th><th>Snow</th><th>Temp</th><th>Wind, gust (${windUnit()})</th><th>Freezing level</th></tr></thead><tbody>${blocks.map(b => { const m = b[1] || b[0]; return `<tr><td>${hr(b[0])}</td><td>${sky(b)}</td><td><b>${snow(b.reduce((s,x) => s+x.snow, 0))}</b></td><td>${temp(m.t)}</td><td>${m.dir == null ? "" : ["N","NE","E","SE","S","SW","W","NW"][Math.round(m.dir/45)%8]} ${wind(m.wind)}, ${wind(Math.max(...b.map(x => x.gust || 0)))}</td><td>${high(m.frz)}</td></tr>`; }).join("")}</tbody></table></div></section>
     ${detail.backup ? "" : `<section class="band" style="padding-top:0"><h2>What each forecast says for days 1–5</h2>${lines.map(([name,v]) => { return `<div class="model"><span>${name}</span><span class="track"><i style="width:${v == null ? 0 : v/Math.max(2.54, ...lines.map(l => l[1] || 0))*100}%"></i></span><b>${v == null ? "No data" : snow(v)}</b></div>`; }).join("")}<p>The closer they agree, the more you can trust the total.${five ? ` The National Weather Service forecast is for ${elev(detail.ft)} and is adjusted by its forecasters, so it counts for two thirds of our estimate.` : ""} Models lean toward the lowest.</p></section>`}`;
@@ -211,7 +235,8 @@ async function show() {
     if (r ? detail.id !== r.id : !board) app.innerHTML = `<section class="band blue"><h1>Loading ${r ? esc(r.name) : "forecasts"}…</h1></section>`;
     await (r ? loadDetail(r) : loadBoard());
     if (mine === turn) { r ? drawDetail(r) : drawBoard();
-      if (r ? detail.backup : backup) { say.hidden = false; say.textContent = "Our main weather source isn't answering. Showing National Weather Service forecasts" + (r ? "." : " for US resorts only.") + " They cover up to seven days."; } }
+      if (r ? detail.backup : backup) { say.hidden = false; say.textContent = "Our main weather source isn't answering. Showing National Weather Service forecasts" + (r ? "." : " for US resorts only.") + " They cover up to seven days."; }
+      else if (r ? NWS_GRIDS[r.id] && !detail.nws && DATA_MODE !== "sample" : noNws) { say.hidden = false; say.textContent = "The National Weather Service is slow to answer, so " + (r ? "this estimate uses" : "some estimates use") + " the four models only. Reload to try again."; } }
   } catch (e) {
     console.error(e);
     if (mine === turn) app.innerHTML = `<section class="band blue"><h1>The forecast didn't load</h1><p style="margin:14px 0">${esc(e.message)}</p><div class="seg"><button data-retry aria-pressed="true">Try again</button></div></section>`;
@@ -223,8 +248,8 @@ function redraw(sel) { show().then(() => sel && $(sel)?.focus({preventScroll:tru
 document.addEventListener("click", e => {
   const b = e.target.closest("button"); if (!b) return; const d = b.dataset;
   if (d.unit) { S.unit = d.unit; save(); redraw("#"+b.id); }
-  else if (d.fav) { S.favs = S.favs.includes(d.fav) ? S.favs.filter(x => x !== d.fav) : [...S.favs, d.fav]; save(); if ($("#rows")) { drawRows(); drawAlerts(); $("#"+b.id)?.focus({preventScroll:true}); } else redraw("#"+b.id); }
-  else if (d.alert) { const u = metric() ? 5 : 2.54, n = Math.round(S.alertCm/u)+(+d.alert); S.alertCm = Math.min(76.2, Math.max(u, n*u)); save(); drawAlerts(); drawRows(); drawMap(); $("#"+b.id).focus(); }
+  else if (d.fav) { S.favs = S.favs.includes(d.fav) ? S.favs.filter(x => x !== d.fav) : [...S.favs, d.fav]; save(); if ($("#rows")) { drawRows(); drawAlerts(); drawFavs(); $("#"+b.id)?.focus({preventScroll:true}); } else redraw("#"+b.id); }
+  else if (d.alert) { const u = metric() ? 5 : 2.54, n = Math.round(S.alertCm/u)+(+d.alert); S.alertCm = Math.min(76.2, Math.max(u, n*u)); save(); drawAlerts(); drawRows(); drawFavs(); drawMap(); $("#"+b.id).focus(); }
   else if ("day" in d) { mapDay = d.day; document.querySelectorAll("[data-day]").forEach(x => x.setAttribute("aria-pressed", x === b)); drawMap(); }
   else if (d.zoom) { const m = $("#map"); if (+d.zoom) zoomAt(+d.zoom, m.clientWidth/2, m.clientHeight/2); else { view.z = 1; drawMap(); } }
   else if (d.level) { level = d.level; redraw(`[data-level=${level}]`); }
